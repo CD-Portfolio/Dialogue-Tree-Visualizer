@@ -2,8 +2,8 @@
 
 
 a = Analysis(
-    ['ui\\main_window.py'],
-    pathex=[],
+    ['ui/main_window.py'],
+    pathex=['.'],
     binaries=[],
     datas=[],
     hiddenimports=[],

@@ -1,4 +1,3 @@
-# No external dependencies required
-
-Python 3.10+
-Tkinter support required
+# No external runtime dependencies.
+# Requires Python 3.10+ and Tkinter (system package python3-tk on some Linux).
+# Dev tools (pytest, ruff) are declared in pyproject.toml: pip install -e ".[dev]"

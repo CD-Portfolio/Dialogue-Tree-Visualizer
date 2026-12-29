@@ -20,18 +20,19 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 
 ### Navigation and search
 
-- Search window (Ctrl+F) matching node ID, speaker, or dialogue text
+- Search window (Ctrl+F) matching node ID, speaker, dialogue text, or choice text
 - Double-click or Enter on a search result to jump the view to that node
 
 ### Validation
 
-The validate action reports three kinds of structural problems:
+The validate action reports structural problems:
 
 - Broken links: a choice whose `next_node_id` does not exist in the graph
-- Unreachable nodes: nodes that cannot be reached from the start node
-- Dead ends: nodes with no choices
+- Missing start node, and unreachable nodes that cannot be reached from the start
+- Dead ends: nodes with no choices that are not marked `"is_ending": true`
+- Empty speaker or text, duplicate choices to the same target, and self-loops
 
-Broken-link and unreachable nodes are highlighted on the canvas, and the report can jump to the first error. Note that a deliberate ending also has no choices, so intentional endings appear in the dead-end list.
+Broken-link and unreachable nodes are highlighted on the canvas, and the report can jump to the first error. Validation logic lives in `core/validation.py` and returns structured issues (severity, code, node_id, message).
 
 ### History
 
@@ -91,10 +92,12 @@ git clone https://github.com/CD-Portfolio/Dialogue-Tree-Visualizer.git
 cd Dialogue-Tree-Visualizer
 ```
 
-Start the graphical editor:
+Start the graphical editor (either form works):
 
 ```bash
 python ui/main_window.py
+# or
+python -m ui.main_window
 ```
 
 On startup the editor looks for `ui/data/demo_dialogue.json`. If that file is missing or empty, it opens with a small built-in demo dialogue instead. Use the "open json" and "save json" buttons in the side panel to load and save your own files.
@@ -105,7 +108,7 @@ There is also a small console entry point that prints a dialogue tree as text:
 python main.py
 ```
 
-It reads `data/example_dialogue.json` if that file exists, and otherwise prints an empty dialogue. Note that neither data file is currently included in the repository, so the editor's built-in demo and the example below are the quickest way to see the format.
+It reads `data/example_dialogue.json` (included in the repository), or a file path passed as an argument: `python main.py path/to/dialogue.json`. Invalid files print a clear error and exit with code 2.
 
 ## Example JSON
 
@@ -113,6 +116,7 @@ This example matches the format loaded by `core/dialogue_tree.py` (`load_dialogu
 
 ```json
 {
+  "schema_version": 1,
   "title": "Village Request",
   "start_node_id": "node_start",
   "nodes": [
@@ -143,48 +147,57 @@ This example matches the format loaded by `core/dialogue_tree.py` (`load_dialogu
 
 Format notes:
 
-- `title` is the name of the dialogue, and `start_node_id` must match the `node_id` of one of the nodes.
-- Each node needs `node_id`, `speaker`, `text`, and `choices`. The core loader reads these keys directly, so a missing key raises an error.
-- Each choice needs `text` (the label shown to the player) and `next_node_id` (the node it leads to).
-- An empty `choices` list marks the end of a branch.
-- The graphical editor additionally saves a `positions` object with canvas coordinates per node, and writes the node identifier as `id` instead of `node_id`. The editor's own loader accepts both `id` and `node_id`, but the core loader expects `node_id` (see Limitations).
+- `schema_version` is currently `1`. `title` is the name of the dialogue, and `start_node_id` must match the `node_id` of one of the nodes.
+- Each node has `node_id`, `speaker`, `text`, `is_ending`, and `choices`. Each choice has `text` (the label shown to the player) and `next_node_id` (the node it leads to).
+- The editor saves canvas coordinates under `layout.positions`, keyed by node ID.
+- Legacy files from older editor versions (node identifier as `id`, top-level `positions`) still load and are migrated to schema v1 on the next save.
+- Loading is strict and all-or-nothing: duplicate node IDs, repeated JSON keys, unknown fields (they would be lost on re-save), a missing start node, malformed choices or wrong types raise `DialogueFormatError` naming the offending field, and the current graph is never replaced by a partial load. A UTF-8 BOM is accepted, and stale legacy canvas positions for deleted nodes are ignored. Broken choice links still load so they can be fixed in the editor; validation reports them. Saving validates the tree first and writes atomically, preserving the existing file's permissions.
 
 ## Architecture
 
 ```text
 Dialogue-Tree-Visualizer/
   core/
-    dialogue_tree.py   # DialogueNode, DialogueTree, and the JSON loader
+    dialogue_tree.py   # unified model + schema v1 load/save with legacy migration
+    validation.py      # structured validation issues
+    layout.py          # BFS levels and canvas positions
   ui/
-    main_window.py     # Tkinter editor: canvas, side panel, search, validation
+    main_window.py     # Tkinter editor: canvas, side panel, search, validation UI
+  tests/               # core, validation, layout and GUI smoke tests
+  data/
+    example_dialogue.json
   main.py              # console entry point that prints a tree as text
-  requirements.txt     # notes only: Python 3.10+, Tkinter, no dependencies
-  main.spec            # PyInstaller spec for main.py
-  main_window.spec     # PyInstaller spec for the editor
+  pyproject.toml       # metadata, dev dependencies, pytest/ruff config
+  .github/workflows/ci.yml
   LICENSE
 ```
 
-- `core/dialogue_tree.py` is the small data model: a `DialogueNode` (ID, speaker, text, list of choices), a `DialogueTree` (title, nodes, start node), and `load_dialogue_from_json`, which builds a tree from the JSON format above.
-- `ui/main_window.py` is the editor. It is currently self-contained: it defines its own copy of the node and tree classes, loads and saves JSON (including canvas positions), renders nodes and edges on a Tkinter canvas, and implements editing, search, validation, and undo/redo.
+- `core/` is the single source of truth for the model (`DialogueNode`, `Choice`, `DialogueTree`), strict JSON loading/saving, validation and layout. It has no GUI dependencies.
+- `ui/main_window.py` imports the model from `core`; importing it does not create a window (call `main()`), and it renders nodes and edges on a Tkinter canvas with editing, search, validation and undo/redo.
 - `main.py` uses the core model to print a dialogue file to the console in readable form.
 
 ## Testing status
 
-There are no automated tests in this repository yet: there is no `tests/` folder and no test runner configuration. So far the project has been verified manually through the editor (creating, editing, connecting, validating, saving, and reopening graphs).
+68 automated tests: core load/save round-trips, legacy `id` migration, duplicate IDs, strict-loading errors (unknown fields, repeated JSON keys, BOM, stale legacy positions), save validation and permissions, structured validation, layout (orphans, wide levels, missing start), console entry point, and GUI tests (open/edit/save/reload, bad file keeps current tree, rename conflicts, delete/undo/validate) that run under Xvfb.
 
-As a basic sanity check, all three Python modules (`main.py`, `core/dialogue_tree.py`, `ui/main_window.py`) pass a syntax check, the example JSON above loads successfully through `load_dialogue_from_json` in `core/dialogue_tree.py`, and `python main.py` runs and exits cleanly when no example data file is present. The graphical interface itself needs a display, so it is checked manually rather than in a headless environment.
+```bash
+pip install -e ".[dev]"
+python -m pytest -m "not gui"   # headless
+DTV_REQUIRE_GUI=1 xvfb-run -a python -m pytest -m gui
+ruff check core ui tests main.py
+```
 
-Adding automated tests, starting with the JSON loader and the validation rules, is a natural next step.
+GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GUI tests under Xvfb with `DTV_REQUIRE_GUI=1` so they cannot silently skip.
 
 ## Limitations
 
 - Desktop only: the editor is a Tkinter application and needs a display. There is no web or command-line editing interface.
 - One graph at a time: the editor works on a single dialogue file, with no project or multi-file management and no autosave.
 - Plain branching only: nodes carry speaker, text, and choices. There are no conditions, variables, flags, or scripting hooks, and no export format for a specific game engine.
-- Validation covers structure only (broken links, unreachable nodes, dead ends). It does not check writing quality, duplicate node IDs in a hand-written file, or whether an ending was intentional.
-- The core model and the editor each define their own node and tree classes, and their JSON dialects differ slightly: the editor saves the node identifier as `id` plus a `positions` object, while the core loader expects `node_id`. A file saved by the editor therefore does not load through `core/dialogue_tree.py` without renaming `id` to `node_id`. Unifying the two models is known cleanup work.
-- The core loader is strict: missing keys in the JSON raise an error instead of falling back to defaults. The editor's loader is more forgiving and reports an empty or invalid file in the status bar.
-- No example data files are shipped yet, even though `main.py` and the editor look for them at fixed paths (see Running). The editor falls back to a built-in demo.
+- Validation covers structure only (broken links, unreachable nodes, dead ends, empty speaker/text, duplicate choices, self-loops). It does not check writing quality.
+- There is no dirty-state/autosave protection yet: unsaved panel edits can still be lost when switching nodes or closing the window. This is the next planned stage.
+- The editor has no control for `is_ending`: it keeps the value from the file (clearing it when choices are added), and new nodes without choices show as dead ends.
+- A choice row missing its text or target is discarded on "apply changes".
 - Performance with very large graphs has not been measured; every edit redraws the whole canvas.
 
 ## Related projects
