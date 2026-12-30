@@ -25,3 +25,26 @@ def write(tmp_path):
         path.write_text(text, encoding=encoding)
         return path
     return _write
+
+
+DIALOGS = ("showerror", "showwarning", "showinfo", "askyesno", "askyesnocancel")
+
+
+@pytest.fixture(autouse=True)
+def _isolate(tmp_path, monkeypatch):
+    """Never touch the real autosave folder, and never block on a modal dialog."""
+    monkeypatch.setenv("DTV_AUTOSAVE_DIR", str(tmp_path / "autosave"))
+    try:
+        from tkinter import filedialog, messagebox
+    except ImportError:
+        return
+
+    def unexpected(name):
+        def fail(*args, **kwargs):
+            raise AssertionError(f"unexpected dialog {name}: {args}")
+        return fail
+
+    for name in DIALOGS:
+        monkeypatch.setattr(messagebox, name, unexpected(name))
+    for name in ("askopenfilename", "asksaveasfilename"):
+        monkeypatch.setattr(filedialog, name, unexpected(name))
