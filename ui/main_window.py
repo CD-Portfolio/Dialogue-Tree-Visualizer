@@ -7,6 +7,7 @@ Works both as ``python -m ui.main_window`` and ``python ui/main_window.py``.
 
 import os
 import sys
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -28,10 +29,20 @@ from core.dialogue_tree import (  # noqa: E402
     load_dialogue_from_json,
     save_dialogue_to_json,
     tree_from_dict,
-    tree_to_dict,
 )
 from core.layout import compute_layout as _core_compute_layout  # noqa: E402
 from core.layout import compute_positions  # noqa: E402
+from core.session import (  # noqa: E402
+    Autosave,
+    DocumentState,
+    PanelError,
+    PanelState,
+    apply_panel,
+    may_discard,
+    read_draft,
+    rename_node,
+    snapshot,
+)
 from core.validation import validate_tree  # noqa: E402
 
 
@@ -63,6 +74,8 @@ NODE_W,   NODE_H     = 200, 108
 LEVEL_GAP            = 190
 ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.15, 3.0, 1.12
 DATA_FILE = _path("data/demo_dialogue.json")
+APP_TITLE = "DTV - Dialogue Tree Visualizer"
+AUTOSAVE_MS = 15_000
 
 MONO    = ("Consolas", 9)
 MONO_SM = ("Consolas", 8)
@@ -106,13 +119,18 @@ def _startup_tree():
     return _default_tree(), None
 
 
-def main(start_mainloop=True):
+def main(start_mainloop=True, autosave_dir=None):
     """Create the editor window. Returns the Tk root (for smoke tests)."""
-    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _startup_error, _ui_actions
+    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed
     # ── WINDOW ────────────────────────────────────────────────────────────────────
     window = tk.Tk()
     window.geometry("1400x860")
-    window.title("DTV — Dialogue Tree Visualizer")
+    _title_job = _autosave_job = None
+    _highlights_suppressed = False
+    panel_baseline = None
+    doc = DocumentState()
+    autosave = Autosave(autosave_dir)
+    window.title("DTV - Dialogue Tree Visualizer")
     window.configure(bg=C["panel"])
 
     style = ttk.Style()
@@ -200,15 +218,15 @@ def main(start_mainloop=True):
     bc_inner = tk.Frame(bc_frame, bg=C["panel"])
     bc_inner.pack(fill=tk.X, padx=10, pady=6)
     tk.Label(bc_inner, text="tree / ", bg=C["panel"], fg=C["text_dim"], font=MONO_SM).pack(side=tk.LEFT)
-    bc_node_lbl = tk.Label(bc_inner, text="—", bg=C["panel"], fg=C["blood"], font=MONO_SM)
+    bc_node_lbl = tk.Label(bc_inner, text="-", bg=C["panel"], fg=C["blood"], font=MONO_SM)
     bc_node_lbl.pack(side=tk.LEFT)
     _sep(bc_frame)
 
     # ── IDENTITY ──────────────────────────────────────────────────────────────────
     _section("Identity")
-    node_id_var  = tk.StringVar(value="—")
+    node_id_var  = tk.StringVar(value="-")
     speaker_var  = tk.StringVar()
-    type_var     = tk.StringVar(value="—")
+    type_var     = tk.StringVar(value="-")
 
     id_entry = _prop_row("ID", lambda p: _entry(p, textvariable=node_id_var, fg=C["blood"]), required=True)
 
@@ -219,6 +237,12 @@ def main(start_mainloop=True):
     _sep()
 
     speaker_entry = _prop_row("Speaker", lambda p: _entry(p, textvariable=speaker_var))
+
+    ending_var = tk.BooleanVar(value=False)
+    ending_check = _prop_row("Ending", lambda p: tk.Checkbutton(
+        p, text="is_ending", variable=ending_var, bg=C["row"], fg=C["blood"],
+        activebackground=C["row"], selectcolor=C["row"], font=MONO_SM, anchor="w",
+        command=lambda: schedule_title()))
 
     # ── DIALOGUE ──────────────────────────────────────────────────────────────────
     _section("Dialogue")
@@ -249,7 +273,7 @@ def main(start_mainloop=True):
 
     # ── METADATA ──────────────────────────────────────────────────────────────────
     _section("Metadata")
-    pos_var       = tk.StringVar(value="—")
+    pos_var       = tk.StringVar(value="-")
     edges_in_var  = tk.StringVar(value="0")
     edges_out_var = tk.StringVar(value="0")
     for lbl, var in [("Position", pos_var), ("Edges out", edges_out_var), ("Edges in", edges_in_var)]:
@@ -261,7 +285,7 @@ def main(start_mainloop=True):
     zoom_row = tk.Frame(panel, bg=C["row"]); zoom_row.pack(fill=tk.X, padx=10, pady=6)
     zoom_lbl = tk.Label(zoom_row, text="100%", bg=C["row"], fg=C["text_mono"], font=MONO_SM)
     zoom_lbl.pack(side=tk.LEFT)
-    for sym, fn in [("⌂", lambda: reset_view()), ("−", lambda: zoom_at_center(1/ZOOM_STEP)), ("+", lambda: zoom_at_center(ZOOM_STEP))]:
+    for sym, fn in [("⌂", lambda: reset_view()), ("-", lambda: zoom_at_center(1/ZOOM_STEP)), ("+", lambda: zoom_at_center(ZOOM_STEP))]:
         b = tk.Label(zoom_row, text=sym, bg=C["section"], fg=C["blood"], font=MONO_SM,
                      padx=8, pady=2, cursor="hand2", relief=tk.FLAT,
                      highlightthickness=1, highlightbackground=C["border_mid"])
@@ -273,9 +297,11 @@ def main(start_mainloop=True):
     _section("Actions")
     act_frame = tk.Frame(panel, bg=C["panel"]); act_frame.pack(fill=tk.X, padx=10, pady=8)
     _btn(act_frame, "✓  apply changes", C["blood_faint"], lambda: save_node(), full=True)
+    _btn(act_frame, "revert panel edits", C["section"], lambda: revert_panel(), full=True)
     for row_items in [
         [("+  new node",  lambda: add_node()),       ("⌘F  find",     lambda: open_search())],
-        [("💾 save json", lambda: save_json()),       ("📂 open json", lambda: open_json())],
+        [("💾 save",      lambda: save_current()),    ("📂 open json", lambda: open_json())],
+        [("new dialogue", lambda: new_dialogue()),    ("save as",      lambda: save_json())],
         [("validate",     lambda: open_validate()),   ("undo (^Z)",    lambda: undo())],
         [("delete node",  lambda: delete_node()),],
     ]:
@@ -311,9 +337,7 @@ def main(start_mainloop=True):
     _undo_stack, _redo_stack = [], []
 
     def _snapshot():
-        tree.positions = {nid: dict(p) for nid, p in node_positions.items()
-                          if nid in tree.nodes}
-        return tree_to_dict(tree)
+        return snapshot(tree, node_positions)
 
     def _restore(snap):
         global tree, selected_node_id
@@ -325,25 +349,187 @@ def main(start_mainloop=True):
         else:
             selected_node_id = None
             _clear_panel()
-        draw_all()
+        draw_all(); refresh_highlights()
 
     def push_history():
+        global _highlights_suppressed
+        _highlights_suppressed = False
         _undo_stack.append(_snapshot())
         if len(_undo_stack) > 60: _undo_stack.pop(0)
         _redo_stack.clear()
 
     def undo(e=None):
+        if not commit_panel(): return
         if not _undo_stack: panel_status.config(text="nothing to undo"); return
         _redo_stack.append(_snapshot()); _restore(_undo_stack.pop())
         panel_status.config(text="undo ✓")
 
     def redo(e=None):
+        if not commit_panel(): return
         if not _redo_stack: panel_status.config(text="nothing to redo"); return
         _undo_stack.append(_snapshot()); _restore(_redo_stack.pop())
         panel_status.config(text="redo ✓")
 
     window.bind("<Control-z>", undo); window.bind("<Control-Z>", undo)
     window.bind("<Control-y>", redo); window.bind("<Control-Y>", redo)
+
+    # ── PANEL EDITS ───────────────────────────────────────────────────────────────
+    # Every action that reloads or clears the panel calls commit_panel() first.
+    def panel_state():
+        return PanelState(node_id_var.get(), speaker_var.get(), text_entry.get("1.0", "end-1c"),
+                          tuple((r["text_var"].get(), r["next_var"].get()) for r in choice_rows),
+                          bool(ending_var.get()))
+
+    def panel_pending():
+        return (selected_node_id in tree.nodes and panel_baseline is not None
+                and panel_state() != panel_baseline)
+
+    def commit_panel(report=True):
+        """Apply pending panel edits. False means they are invalid and still in the panel."""
+        global selected_node_id, _highlights_suppressed
+        if not panel_pending(): return True
+        old_id, current = selected_node_id, panel_state()
+        push_history_snapshot = _snapshot()
+        redo_backup = list(_redo_stack)
+        try:
+            new_id = apply_panel(tree, old_id, panel_baseline, current)
+        except PanelError as exc:
+            panel_status.config(text="not applied - see message")
+            if report:
+                messagebox.showerror("Panel edits not applied",
+                                     f"{exc}\n\nFix this, or press 'revert panel edits'.",
+                                     parent=window)
+            return False
+        if new_id != old_id:
+            node_positions[new_id] = node_positions.pop(old_id, {})
+            _error_nodes.discard(old_id)
+            selected_node_id = new_id
+        if _snapshot() != push_history_snapshot:
+            _undo_stack.append(push_history_snapshot)
+            del _undo_stack[:-60]
+            _redo_stack.clear()
+        else:
+            _redo_stack[:] = redo_backup
+        _load_node_to_panel(selected_node_id)
+        _highlights_suppressed = False
+        draw_all(); refresh_highlights()
+        return True
+
+    def revert_panel():
+        if selected_node_id in tree.nodes:
+            _load_node_to_panel(selected_node_id)
+            panel_status.config(text="panel edits reverted")
+        schedule_title()
+
+    # ── DIRTY STATE / AUTOSAVE ────────────────────────────────────────────────────
+    def is_dirty():
+        return doc.is_dirty(_snapshot()) or panel_pending()
+
+    def refresh_highlights(redraw=True):
+        """Live canvas highlights: every error/warning node, kept current."""
+        global _error_nodes
+        if _highlights_suppressed:
+            return
+        highlights = {i.node_id for i in validate_tree(tree)
+                      if i.severity in ("error", "warning") and i.node_id}
+        if highlights != _error_nodes:
+            _error_nodes = highlights
+            if redraw:
+                draw_all()
+
+    def refresh_title():
+        global _title_job
+        _title_job = None
+        name = os.path.basename(doc.path) if doc.path else "unsaved document"
+        window.title(f"{'* ' if is_dirty() else ''}{name} - {APP_TITLE}")
+        refresh_highlights()
+
+    def schedule_title():
+        global _title_job
+        if _title_job is None:
+            _title_job = window.after(100, refresh_title)
+
+    def autosave_now():
+        """Write a draft if anything is unsaved, otherwise remove our draft."""
+        try:
+            if not is_dirty():
+                autosave.clear()
+            else:
+                pending = panel_pending()
+                autosave.write(_snapshot(), doc.path, panel_state() if pending else None,
+                               selected_node_id if pending else None)
+        except (OSError, DialogueFormatError) as exc:
+            panel_status.config(text=f"autosave failed: {exc}")
+
+    def _autosave_tick():
+        global _autosave_job
+        try:
+            autosave_now()
+        finally:
+            _autosave_job = window.after(AUTOSAVE_MS, _autosave_tick)
+
+    def offer_recovery():
+        global tree, selected_node_id
+        for path in autosave.other_drafts():
+            try:
+                draft = read_draft(path)
+            except (OSError, DialogueFormatError) as exc:
+                messagebox.showwarning("Autosave draft not loaded", str(exc), parent=window)
+                continue
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(draft.saved_at))
+            name = draft.document_path or "a document that was never saved"
+            answer = messagebox.askyesnocancel(
+                "Recover unsaved work?",
+                f"Unsaved work from {when}:\n{name}\n\n"
+                "Yes: recover it\nNo: delete this draft\nCancel: keep it for later",
+                parent=window)
+            if answer is False:
+                path.unlink(missing_ok=True)
+            if not answer:
+                continue
+            tree = draft.tree
+            selected_node_id = None
+            doc.mark_unsaved()  # "save" must not overwrite a file without asking
+            _undo_stack.clear(); _redo_stack.clear(); _error_nodes.clear()
+            _clear_panel(); init_positions(); draw_all()
+            if draft.panel and draft.panel_node_id in tree.nodes:
+                selected_node_id = draft.panel_node_id
+                _load_node_to_panel(selected_node_id)
+                _fill_panel(draft.panel)
+                draw_all()
+            autosave_now()
+            if autosave.path.exists():
+                path.unlink(missing_ok=True)
+            panel_status.config(text="recovered - use 'save json' to keep it")
+            return True
+        return False
+
+    def confirm_discard():
+        """True if the current document may be closed or replaced."""
+        global panel_baseline
+        if not commit_panel(report=False):
+            if not messagebox.askyesno(
+                    "Unapplied panel edits",
+                    "The panel has edits that cannot be applied (for example an incomplete "
+                    "choice).\nDiscard them?", default=messagebox.NO, parent=window):
+                return False
+            revert_panel()
+        return may_discard(
+            doc.is_dirty(_snapshot()),
+            lambda: messagebox.askyesnocancel("Unsaved changes", "Save changes first?",
+                                              parent=window),
+            save_current)
+
+    def request_close():
+        if not confirm_discard(): return False
+        autosave.clear()
+        window.destroy()
+        return True
+
+    def _on_destroy(event):
+        if event.widget is window:
+            for job in (_title_job, _autosave_job):
+                if job is not None: window.after_cancel(job)
 
     # ── COORD HELPERS ─────────────────────────────────────────────────────────────
     def _sx(wx): return wx * cam["scale"] + cam["offset_x"]
@@ -377,6 +563,7 @@ def main(start_mainloop=True):
         y = oy
         while y < ch: canvas.create_line(0, y, cw, y, fill=C["grid"], tags=("grid",)); y += gw
         _draw_edges(); _draw_nodes()
+        schedule_title()
 
     def _draw_nodes():
         sc = cam["scale"]
@@ -432,7 +619,7 @@ def main(start_mainloop=True):
                                 fill=C["text"], tags=(tag,))
 
             if node.choices:
-                # Footer strip — fully inside card: separator at y2-20, text centred in remaining 20px
+                # Footer strip - fully inside card: separator at y2-20, text centred in remaining 20px
                 fy = y2 - _sw(20)
                 canvas.create_line(x1+_sw(4), fy, x2-_sw(4), fy,
                                     fill=C["sky_dark"], width=1, tags=(tag,))
@@ -526,6 +713,8 @@ def main(start_mainloop=True):
     def _on_node_press(event):
         global selected_node_id
         if ctrl_drag["active"]: return
+        drag_data["node_id"] = None
+        if not _get_node_at(event.x, event.y) or not commit_panel(): return
         nid = _get_node_at(event.x, event.y)
         if not nid: return
         drag_data.update(node_id=nid, moved=False, last_sx=event.x, last_sy=event.y)
@@ -551,26 +740,22 @@ def main(start_mainloop=True):
 
     def _on_node_double_click(event):
         nid = _get_node_at(event.x, event.y)
-        if not nid: return
+        if not nid or nid != selected_node_id: return
         pos = node_positions[nid]
         x1, y1 = world_to_screen(pos["x1"], pos["y1"])
         x2, _  = world_to_screen(pos["x2"], pos["y2"])
-        evar   = tk.StringVar(value=nid)
-        inline = _entry(canvas, textvariable=evar, fg=C["blood"])
+        # Shares the panel's ID variable, so typed text is a tracked panel edit.
+        inline = _entry(canvas, textvariable=node_id_var, fg=C["blood"])
+        canvas.delete("inline_entry")
         canvas.create_window((x1+x2)//2, y1 + _sw(11), window=inline,
                               width=_sw(180), tags=("inline_entry",))
 
-        def _confirm(e=None):
-            global selected_node_id
-            new_id = evar.get().strip()
+        def _cancel(e=None):
+            node_id_var.set(selected_node_id or "-")
             canvas.delete("inline_entry")
-            if new_id and new_id != nid:
-                selected_node_id = rename_node_id(nid, new_id)
-                node_id_var.set(selected_node_id)
-            draw_all()
 
-        inline.bind("<Return>", _confirm)
-        inline.bind("<Escape>", lambda e: (canvas.delete("inline_entry"), draw_all()))
+        inline.bind("<Return>", lambda e: commit_panel() and canvas.delete("inline_entry"))
+        inline.bind("<Escape>", _cancel)
         inline.focus_set()
 
     canvas.bind("<Double-Button-1>", _on_node_double_click)
@@ -578,6 +763,7 @@ def main(start_mainloop=True):
     # ── CONTEXT MENU ──────────────────────────────────────────────────────────────
     def _show_context_menu(event):
         global selected_node_id
+        if not commit_panel(): return
         nid = _get_node_at(event.x, event.y)
         wx, wy = screen_to_world(event.x, event.y)
         m = tk.Menu(window, tearoff=0, bg=C["panel"], fg=C["text"],
@@ -605,16 +791,18 @@ def main(start_mainloop=True):
     canvas.bind("<Button-3>", _show_context_menu)
 
     def _duplicate_node(nid):
+        if not commit_panel() or nid not in tree.nodes: return
         src = tree.nodes[nid]
         new_id = nid + "_copy"
         while new_id in tree.nodes: new_id += "_copy"
         push_history()
-        tree.nodes[new_id] = DialogueNode(new_id, src.speaker, src.text, [Choice(c.text, c.next_node_id) for c in src.choices])
+        tree.nodes[new_id] = DialogueNode(new_id, src.speaker, src.text, [Choice(c.text, c.next_node_id) for c in src.choices], src.is_ending)
         pos = node_positions[nid]
         node_positions[new_id] = {k: v+40 for k, v in pos.items()}
         panel_status.config(text=f"duplicated → {new_id}"); draw_all()
 
     def _set_as_start(nid):
+        if not commit_panel() or nid not in tree.nodes: return
         push_history(); tree.start_node_id = nid
         panel_status.config(text=f"start node → {nid} ✓"); draw_all()
 
@@ -648,55 +836,84 @@ def main(start_mainloop=True):
         row_data = {}
         del_btn = tk.Label(frame, text="×", bg=C["array"], fg=C["blood"], font=("Consolas",11), cursor="hand2", padx=6)
         del_btn.pack(side=tk.RIGHT, fill=tk.Y)
-        del_btn.bind("<Button-1>", lambda e: (frame.destroy(), choice_rows.remove(row_data), _update_choice_count()))
+        del_btn.bind("<Button-1>", lambda e: (frame.destroy(), choice_rows.remove(row_data),
+                                              _update_choice_count(), schedule_title()))
+        for var in (text_var, next_var):
+            var.trace_add("write", lambda *_: schedule_title())
         _sep(choices_frame)
         row_data.update(frame=frame, text_var=text_var, next_var=next_var)
         choice_rows.append(row_data); _update_choice_count()
 
-    def _collect_choices():
-        return [Choice(r["text_var"].get().strip(), r["next_var"].get().strip())
-                for r in choice_rows if r["text_var"].get().strip() and r["next_var"].get().strip()]
+    def _add_choice_row():
+        if selected_node_id:
+            _build_choice_row(len(choice_rows)); schedule_title()
+        else:
+            panel_status.config(text="select a node first")
 
-    add_ch_btn.bind("<Button-1>", lambda e: (
-        _build_choice_row(len(choice_rows)) if selected_node_id
-        else panel_status.config(text="select a node first")))
+    add_ch_btn.bind("<Button-1>", lambda e: _add_choice_row())
 
     # ── PANEL LOAD / CLEAR ────────────────────────────────────────────────────────
+    def _set_panel_enabled(enabled):
+        # Without a selection there is nowhere to keep typed text, so disable input.
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for widget in (id_entry, speaker_entry, text_entry, ending_check):
+            widget.config(state=state)
+
+    def _fill_panel(state):
+        node_id_var.set(state.node_id); speaker_var.set(state.speaker)
+        text_entry.delete("1.0", tk.END); text_entry.insert("1.0", state.text)
+        ending_var.set(state.is_ending)
+        _clear_choice_rows()
+        for i, (text, target) in enumerate(state.rows): _build_choice_row(i, text, target)
+
     def _clear_panel():
-        node_id_var.set("—"); speaker_var.set("")
-        text_entry.delete("1.0", tk.END); type_var.set("—")
-        pos_var.set("—"); edges_in_var.set("0"); edges_out_var.set("0")
-        bc_node_lbl.config(text="—"); _clear_choice_rows()
+        global panel_baseline
+        panel_baseline = None
+        _set_panel_enabled(True)
+        canvas.delete("inline_entry")
+        _fill_panel(PanelState("-", "", "", (), False))
+        type_var.set("-")
+        pos_var.set("-"); edges_in_var.set("0"); edges_out_var.set("0")
+        bc_node_lbl.config(text="-")
+        _set_panel_enabled(False)
 
     def _load_node_to_panel(nid):
+        global panel_baseline
         node = tree.nodes[nid]
-        node_id_var.set(nid); speaker_var.set(node.speaker)
-        text_entry.delete("1.0", tk.END); text_entry.insert("1.0", node.text)
+        _set_panel_enabled(True)
+        _fill_panel(PanelState(nid, node.speaker, node.text,
+                               tuple((c.text, c.next_node_id) for c in node.choices),
+                               node.is_ending))
+        panel_baseline = panel_state()
         type_var.set("START NODE" if nid == tree.start_node_id else "dialogue fragment")
         pos = node_positions.get(nid, {})
-        pos_var.set(f"{int(pos['x1'])}, {int(pos['y1'])}" if pos else "—")
+        pos_var.set(f"{int(pos['x1'])}, {int(pos['y1'])}" if pos else "-")
         edges_out_var.set(str(len(node.choices)))
         edges_in_var.set(str(sum(1 for n in tree.nodes.values() for c in n.choices if c.next_node_id == nid)))
         bc_node_lbl.config(text=nid); panel_status.config(text=f"editing · {nid}")
-        _clear_choice_rows()
-        for i, c in enumerate(node.choices): _build_choice_row(i, c.text, c.next_node_id)
+        schedule_title()
+
+    text_entry.bind("<KeyRelease>", lambda e: schedule_title())
+    text_entry.bind("<<Paste>>", lambda e: schedule_title())
+    speaker_var.trace_add("write", lambda *_: schedule_title())
+    node_id_var.trace_add("write", lambda *_: schedule_title())
 
     # ── RENAME / ACTIONS ──────────────────────────────────────────────────────────
-    def rename_node_id(old_id, new_id, push=True):
-        if not new_id or new_id == old_id: return old_id
+    def rename_node_id(old_id, new_id):
+        global selected_node_id
+        if not new_id or new_id == old_id or not commit_panel(): return old_id
         if new_id in tree.nodes:
             panel_status.config(text=f"ID '{new_id}' exists!")
             messagebox.showerror("Duplicate ID",
                                  f"A node with ID '{new_id}' already exists.", parent=window)
             return old_id
-        if push: push_history()
-        node = tree.nodes.pop(old_id)
-        node.node_id = new_id; tree.nodes[new_id] = node
+        push_history()
+        rename_node(tree, old_id, new_id)
         node_positions[new_id] = node_positions.pop(old_id, {})
-        if tree.start_node_id == old_id: tree.start_node_id = new_id
-        for n in tree.nodes.values():
-            for c in n.choices:
-                if c.next_node_id == old_id: c.next_node_id = new_id
+        if selected_node_id == old_id:
+            selected_node_id = new_id
+            _load_node_to_panel(new_id)
+        draw_all()
         panel_status.config(text=f"renamed {old_id} → {new_id} ✓"); return new_id
 
     def _gen_id():
@@ -713,29 +930,18 @@ def main(start_mainloop=True):
         panel_status.config(text=f"created: {new_id}"); draw_all()
 
     def save_node():
-        global selected_node_id
-        if not selected_node_id: panel_status.config(text="no node selected"); return
-        new_id = node_id_var.get().strip()
-        if new_id and new_id != selected_node_id and new_id in tree.nodes:
-            panel_status.config(text=f"ID '{new_id}' exists!")
-            messagebox.showerror("Duplicate ID",
-                                 f"A node with ID '{new_id}' already exists.", parent=window)
-            return
-        push_history()
-        if new_id and new_id != selected_node_id:
-            selected_node_id = rename_node_id(selected_node_id, new_id, push=False)
-        node = tree.nodes[selected_node_id]
-        node.speaker = speaker_var.get().strip()
-        node.text    = text_entry.get("1.0", tk.END).strip()
-        node.choices = _collect_choices()
-        if node.choices: node.is_ending = False
-        _load_node_to_panel(selected_node_id)
-        panel_status.config(text=f"applied \u00b7 {selected_node_id} \u2713"); draw_all()
+        if not selected_node_id:
+            panel_status.config(text="no node selected"); return False
+        if commit_panel():
+            panel_status.config(text=f"applied · {selected_node_id} ✓")
+            return True
+        return False
 
     def delete_node():
         global selected_node_id
         if not selected_node_id: panel_status.config(text="no node selected"); return
         if selected_node_id == tree.start_node_id: panel_status.config(text="cannot delete start node"); return
+        if not commit_panel(): return
         push_history()
         del tree.nodes[selected_node_id]
         node_positions.pop(selected_node_id, None)
@@ -744,95 +950,164 @@ def main(start_mainloop=True):
         selected_node_id = None; _clear_panel()
         panel_status.config(text="deleted ✓"); draw_all()
 
-    def save_json():
-        path = filedialog.asksaveasfilename(
-            defaultextension=".json", filetypes=[("JSON files","*.json"),("All","*")],
-            initialfile=os.path.basename(DATA_FILE))
-        if not path: return
-        tree.positions = {nid: dict(p) for nid, p in node_positions.items() if nid in tree.nodes and p}
+    def _write_to(path):
         try:
+            _snapshot()  # copies canvas positions into the tree
             save_dialogue_to_json(tree, path)
         except (DialogueFormatError, OSError) as exc:
             panel_status.config(text=f"save failed: {exc}")
-            messagebox.showerror("Cannot save file", str(exc), parent=window); return
-        panel_status.config(text=f"saved \u2192 {os.path.basename(path)} \u2713")
+            messagebox.showerror("Cannot save file", str(exc), parent=window)
+            return False
+        doc.mark_saved(_snapshot(), os.path.abspath(path))
+        autosave_now()  # removes the draft
+        schedule_title()
+        panel_status.config(text=f"saved → {os.path.basename(path)} ✓")
+        return True
+
+    def save_json():
+        """Save as: always asks for a file name."""
+        if not commit_panel(): return False
+        path = filedialog.asksaveasfilename(
+            defaultextension=".json", filetypes=[("JSON files","*.json"),("All","*")],
+            initialfile=os.path.basename(doc.path or DATA_FILE))
+        return _write_to(path) if path else False
+
+    def save_current():
+        """Save to the current path without a dialog; ask only if unnamed."""
+        if not commit_panel(): return False
+        if doc.path: return _write_to(doc.path)
+        return save_json()
+
+    def quick_save(e=None):
+        save_current()
+        return "break"
 
     def open_json():
-        global tree, selected_node_id
+        global tree, selected_node_id, _highlights_suppressed
         path = filedialog.askopenfilename(filetypes=[("JSON files","*.json"),("All","*")])
-        if not path: return
+        if not path: return False
         try:
             loaded = load_from_json(path)
         except (DialogueFormatError, OSError) as exc:
-            # Current graph is untouched - never replace it with a partial load.
+            # Current graph is untouched - never replace it with a partial load,
+            # and the user is not asked about discarding work for a broken file.
             panel_status.config(text=f"open failed: {exc}")
-            messagebox.showerror("Cannot open file", str(exc), parent=window); return
-        push_history()
+            messagebox.showerror("Cannot open file", str(exc), parent=window); return False
+        if not confirm_discard(): return False
         tree = loaded; selected_node_id = None
-        _error_nodes.clear()
-        _clear_panel(); init_positions(); draw_all()
-        panel_status.config(text=f"opened \u2190 {os.path.basename(path)} \u2713")
+        # Undo must not bring another document's content into this file.
+        _undo_stack.clear(); _redo_stack.clear()
+        _highlights_suppressed = False
+        _clear_panel(); init_positions()
+        doc.mark_saved(_snapshot(), os.path.abspath(path))
+        autosave_now()
+        draw_all(); refresh_highlights()
+        panel_status.config(text=f"opened ← {os.path.basename(path)} ✓")
+        return True
+
+    def new_dialogue():
+        global tree, selected_node_id, _highlights_suppressed
+        if not confirm_discard(): return False
+        tree = DialogueTree(title="Untitled")
+        tree.add_node(DialogueNode("node_start", "Speaker", "Dialogue text",
+                                   is_ending=True))
+        tree.set_start("node_start")
+        _undo_stack.clear(); _redo_stack.clear()
+        _highlights_suppressed = False
+        selected_node_id = "node_start"
+        init_positions(); _load_node_to_panel("node_start")
+        doc.mark_saved(_snapshot(), None)  # clean, but no file yet
+        autosave_now()
+        draw_all(); refresh_highlights(); schedule_title()
+        panel_status.config(text="new dialogue")
+        return True
 
     def jump_to_node(nid):
         global selected_node_id
-        if nid not in node_positions: return
+        if nid not in node_positions or not commit_panel(): return False
         pos = node_positions[nid]
         cx, cy = (pos["x1"]+pos["x2"])/2, (pos["y1"]+pos["y2"])/2
         cw, ch = canvas.winfo_width() or CANVAS_W, canvas.winfo_height() or CANVAS_H
         cam["offset_x"] = cw/2 - cx*cam["scale"]
         cam["offset_y"] = ch/2 - cy*cam["scale"]
         selected_node_id = nid; _load_node_to_panel(nid); draw_all()
+        return True
 
     # ── VALIDATE ──────────────────────────────────────────────────────────────────
     def run_validation():
-        """Return report sections plus structured issues (no string parsing)."""
+        """Structured issues plus legacy report sections (no string parsing)."""
         issues = validate_tree(tree)
         def lines(code, fmt):
             return [fmt(i) for i in issues if i.code == code]
         return {
             "broken": lines("broken_link", lambda i: f"  [{i.node_id}] {i.message}"),
             "unreachable": lines("unreachable", lambda i: f"  [{i.node_id}]"),
-            "dead_ends": lines("dead_end", lambda i: f"  [{i.node_id}]  {tree.nodes[i.node_id].text[:40]}\u2026"),
+            "dead_ends": lines("dead_end",
+                               lambda i: f"  [{i.node_id}]  {tree.nodes[i.node_id].text[:40]}\u2026"),
+            "errors": [i for i in issues if i.severity == "error"],
+            "warnings": [i for i in issues if i.severity == "warning"],
+            "info": [i for i in issues if i.severity == "info"],
             "_issues": issues,
         }
 
     def open_validate():
-        global _error_nodes
-        issues = run_validation()
-        total  = sum(len(issues[k]) for k in ("broken", "unreachable", "dead_ends"))
-        _error_nodes = {i.node_id for i in issues['_issues'] if i.code in ('broken_link', 'unreachable') and i.node_id}
-        draw_all()
-        win    = tk.Toplevel(window); win.title("Validation Report")
-        win.geometry("460x480"); win.configure(bg=C["panel"]); win.resizable(False, True)
-        tk.Label(win, text="✓ No issues found!" if total==0 else f"⚠ {total} issue(s) found",
-                 bg=C["panel"], fg=C["blood"] if total==0 else C["blood_pale"],
-                 font=("Consolas",11)).pack(pady=(14,6))
-        fr = tk.Frame(win, bg=C["panel"]); fr.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0,8))
-        sb  = ttk.Scrollbar(fr, style="Vertical.TScrollbar"); sb.pack(side=tk.RIGHT, fill=tk.Y)
-        txt = tk.Text(fr, bg=C["row"], fg=C["text"], relief=tk.FLAT,
-                       font=("Consolas",9), yscrollcommand=sb.set, wrap=tk.WORD, borderwidth=0)
-        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.config(command=txt.yview)
-        txt.tag_config("section", foreground=C["blood"], font=("Consolas",9))
-        txt.tag_config("ok",  foreground=C["blood"]); txt.tag_config("err", foreground=C["blood_pale"])
-        for key, title in [("broken","🔗 Broken links"),("unreachable","🚫 Unreachable"),("dead_ends","⛔ Dead ends")]:
-            txt.insert(tk.END, f"\n{title}\n", "section")
-            for line in (issues[key] or ["  — none"]): txt.insert(tk.END, line+"\n", "err" if issues[key] else "ok")
-        txt.config(state=tk.DISABLED)
-        btn_row = tk.Frame(win, bg=C["panel"]); btn_row.pack(fill=tk.X, padx=12, pady=(0,12))
-        first_err = next((i.node_id for i in issues["_issues"]
-                          if i.code in ("broken_link", "unreachable") and i.node_id), None)
-        if first_err:
-            tk.Button(btn_row, text="→ Jump to first error", bg=C["blood_faint"], fg=C["blood"],
-                      relief=tk.FLAT, font=("Consolas",9),
-                      command=lambda: (jump_to_node(first_err), win.destroy())
-                      ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,4))
+        global _highlights_suppressed
+        if not commit_panel(): return
+        _highlights_suppressed = False
+        report = run_validation()
+        issues = report["_issues"]
+        refresh_highlights(redraw=False); draw_all()
+        win = tk.Toplevel(window); win.title("Validation Report")
+        win.geometry("520x480"); win.configure(bg=C["panel"]); win.resizable(False, True)
+        n_err, n_warn = len(report["errors"]), len(report["warnings"])
+        header = ("✓ No errors or warnings" if not (n_err or n_warn)
+                  else f"⚠ {n_err} error(s), {n_warn} warning(s)")
+        tk.Label(win, text=header, bg=C["panel"],
+                 fg=C["blood"] if not (n_err or n_warn) else C["blood_pale"],
+                 font=("Consolas", 11)).pack(pady=(14, 6))
+        tk.Label(win, text="double-click an issue to jump to its node",
+                 bg=C["panel"], fg=C["text_dim"], font=MONO_SM).pack(pady=(0, 6))
+        fr = tk.Frame(win, bg=C["panel"]); fr.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 8))
+        sb = ttk.Scrollbar(fr, style="Vertical.TScrollbar"); sb.pack(side=tk.RIGHT, fill=tk.Y)
+        lb = tk.Listbox(fr, bg=C["row"], fg=C["text"], relief=tk.FLAT,
+                        font=("Consolas", 9), yscrollcommand=sb.set,
+                        selectbackground=C["blood"], selectforeground=C["panel"],
+                        activestyle="none", borderwidth=0)
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True); sb.config(command=lb.yview)
+        issue_nodes = []
+        for issue in issues:
+            where = f"[{issue.node_id}] " if issue.node_id else ""
+            lb.insert(tk.END, f"{issue.severity} {issue.code} {where}{issue.message}")
+            issue_nodes.append(issue.node_id)
+        if not issues:
+            lb.insert(tk.END, "  no issues")
+            issue_nodes.append(None)
+
+        def _jump_selected(_event=None):
+            sel = lb.curselection()
+            index = sel[0] if sel else next(
+                (i for i, nid in enumerate(issue_nodes) if nid), None)
+            if index is not None and issue_nodes[index]:
+                if jump_to_node(issue_nodes[index]):
+                    win.destroy()
+
+        lb.bind("<Double-Button-1>", _jump_selected)
+        lb.bind("<Return>", _jump_selected)
+        btn_row = tk.Frame(win, bg=C["panel"]); btn_row.pack(fill=tk.X, padx=12, pady=(0, 12))
+        if any(issue_nodes):
+            tk.Button(btn_row, text="→ Jump to issue", bg=C["blood_faint"], fg=C["blood"],
+                      relief=tk.FLAT, font=("Consolas", 9), command=_jump_selected
+                      ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+
         def _clear_errors():
-            global _error_nodes; _error_nodes = set(); draw_all(); win.destroy()
+            global _error_nodes, _highlights_suppressed
+            _error_nodes = set(); _highlights_suppressed = True
+            draw_all(); win.destroy()
         tk.Button(btn_row, text="Clear highlights", bg=C["section"], fg=C["blood"],
-                  relief=tk.FLAT, font=("Consolas",9), command=_clear_errors
-                  ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0,4))
+                  relief=tk.FLAT, font=("Consolas", 9), command=_clear_errors
+                  ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
         tk.Button(btn_row, text="Close", bg=C["section"], fg=C["blood"],
-                  relief=tk.FLAT, font=("Consolas",9), command=win.destroy
+                  relief=tk.FLAT, font=("Consolas", 9), command=win.destroy
                   ).pack(side=tk.LEFT, expand=True, fill=tk.X)
         win.bind("<Escape>", lambda e: win.destroy())
 
@@ -874,11 +1149,29 @@ def main(start_mainloop=True):
 
     window.bind("<Control-f>", lambda e: open_search()); window.bind("<Control-F>", lambda e: open_search())
 
+    window.bind("<Control-s>", quick_save)
+    window.bind("<Control-S>", lambda e: (save_json(), "break")[1])
+    window.bind("<Control-o>", lambda e: (open_json(), "break")[1])
+    window.bind("<Control-O>", lambda e: (open_json(), "break")[1])
+    window.bind("<Control-n>", lambda e: (new_dialogue(), "break")[1])
+    window.bind("<Control-N>", lambda e: (new_dialogue(), "break")[1])
+    window.protocol("WM_DELETE_WINDOW", request_close)
+    if window.tk.call("tk", "windowingsystem") == "aqua":  # Cmd-Q on macOS
+        window.createcommand("::tk::mac::Quit", request_close)
+    window.bind("<Destroy>", _on_destroy, add="+")
+
     # ── START ──
     init_positions()
-    draw_all()
+    demo_loaded = os.path.exists(DATA_FILE) and not _startup_error
+    _clear_panel()
+    doc.mark_saved(_snapshot(), DATA_FILE if demo_loaded else None)
+    draw_all(); refresh_highlights()
+    _autosave_job = window.after(AUTOSAVE_MS, _autosave_tick)
+    if start_mainloop:
+        window.after(200, offer_recovery)
     def _set_selected(nid):
         global selected_node_id
+        if not commit_panel(): return
         selected_node_id = nid
         if nid in tree.nodes:
             _load_node_to_panel(nid)
@@ -887,8 +1180,16 @@ def main(start_mainloop=True):
                     "redo": redo, "save_node": save_node,
                     "rename_node_id": rename_node_id, "set_selected": _set_selected,
                     "open_json": open_json, "save_json": save_json,
+                    "save_json_as": save_json, "save_current": save_current,
+                    "new_dialogue": new_dialogue, "close_window": request_close,
+                    "open_validate": open_validate,
+                    "refresh_highlights": refresh_highlights,
                     "jump_to_node": jump_to_node, "run_validation": run_validation,
-                    "draw_all": draw_all}
+                    "draw_all": draw_all, "revert_panel": revert_panel,
+                    "commit_panel": commit_panel, "is_dirty": is_dirty,
+                    "quick_save": quick_save, "request_close": request_close,
+                    "autosave_now": autosave_now, "offer_recovery": offer_recovery,
+                    "confirm_discard": confirm_discard}
     if start_mainloop:
         window.mainloop()
     return window
