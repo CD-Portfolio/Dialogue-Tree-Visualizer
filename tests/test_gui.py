@@ -28,6 +28,13 @@ def editor():
     window.destroy()
 
 
+@pytest.fixture(autouse=True)
+def clean_document(editor):
+    """The window is shared: drop pending panel edits and unsaved state between tests."""
+    editor._ui_actions["revert_panel"]()
+    editor.doc.mark_saved(editor.snapshot(editor.tree, editor.node_positions), None)
+
+
 @pytest.fixture
 def errors(editor, monkeypatch):
     shown = []
@@ -37,6 +44,7 @@ def errors(editor, monkeypatch):
 
 
 def open_file(editor, monkeypatch, path):
+    monkeypatch.setattr(editor.messagebox, "askyesnocancel", lambda *a, **kw: False)  # discard
     monkeypatch.setattr(editor.filedialog, "askopenfilename", lambda **kw: str(path))
     editor._ui_actions["open_json"]()
 

@@ -24,11 +24,13 @@ jobs:
       - name: Lint (syntax + undefined names)
         run: ruff check core ui tests main.py
       - name: Byte-compile
-        run: python -m py_compile main.py core/dialogue_tree.py core/validation.py core/layout.py ui/main_window.py
+        run: python -m compileall -q main.py core ui tests
       - name: Unit tests (headless)
         run: python -m pytest -m "not gui" -q
       - name: Console entry point
         run: python main.py
+      - name: Validation CLI on the example file
+        run: python -m core.validate data/example_dialogue.json
 
   gui-smoke:
     runs-on: ubuntu-latest
