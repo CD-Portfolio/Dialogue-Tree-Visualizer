@@ -32,7 +32,7 @@ The validate action reports structural problems:
 - Dead ends: nodes with no choices that are not marked `"is_ending": true`
 - Empty speaker or text, duplicate choices to the same target, and self-loops
 
-Broken-link and unreachable nodes are highlighted on the canvas, and the report can jump to the first error. Validation logic lives in `core/validation.py` and returns structured issues (severity, code, node_id, message).
+Nodes with errors or warnings are highlighted on the canvas and the highlights update live as you edit. The validation report lists every structured issue; double-clicking an issue (or pressing Enter) jumps to its node. Validation logic lives in `core/validation.py` and returns structured issues (severity, code, node_id, message).
 
 ### History
 
@@ -41,8 +41,10 @@ Broken-link and unreachable nodes are highlighted on the canvas, and the report 
 
 ### Data management
 
-- Open and save dialogue graphs as JSON from the editor
+- Open (Ctrl+O) and save dialogue graphs as JSON from the editor, or start a new dialogue (Ctrl+N)
 - Saved files include node positions, so the layout is restored on reopen
+- `is_ending` checkbox to mark intended endings, so they are not reported as dead ends
+- Unsaved-change tracking, autosave with recovery, and confirmation before closing or opening another file
 - A small built-in demo dialogue is shown on first launch if no saved demo file is found
 
 ## Screenshots
@@ -110,6 +112,31 @@ python main.py
 
 It reads `data/example_dialogue.json` (included in the repository), or a file path passed as an argument: `python main.py path/to/dialogue.json`. Invalid files print a clear error and exit with code 2.
 
+## Saving and recovery
+
+- `*` in the window title means there are unsaved changes. Panel edits that are not applied yet count.
+- Panel edits are applied automatically when you switch nodes, save, validate or undo. If they are invalid (a choice missing its text or target, an empty or duplicate ID, an ending with choices), a message explains why and your input stays in the panel. "revert panel edits" discards it.
+- Completely blank choice rows are dropped.
+- "save" and Ctrl+S write to the current file without asking (a dialog appears only for an unnamed document); "save as" and Ctrl+Shift+S always ask for a file name. Confirming a close or open with "save" also writes to the current path directly.
+- Every 15 seconds unsaved work, including unapplied panel input, is written to a draft in `~/.dialogue_tree_visualizer/autosave/` (override with `DTV_AUTOSAVE_DIR`). Your own files are never written by autosave.
+- After a crash, the next start offers to recover the draft. A recovered document is not linked to a file, so you choose where to save it. Changes from the last 15 seconds before a crash can be lost.
+- Opening a file or starting a new dialogue clears the undo history. A file is loaded and checked before you are asked about unsaved work, so a broken file never prompts you to discard anything.
+
+## Validation from the command line
+
+```bash
+python -m core.validate path/to/dialogue.json [more.json ...]
+python -m core.validate --json path/to/dialogue.json
+```
+
+Several files can be checked in one run; every file is reported, and a load failure (exit 2) outranks validation issues (exit 1). `--json` prints one machine-readable report with per-file issues and a summary.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Valid (info notes such as self-loops are allowed) |
+| 1 | Errors or warnings found |
+| 2 | File missing or unreadable, bad format, or wrong usage |
+
 ## Example JSON
 
 This example matches the format loaded by `core/dialogue_tree.py` (`load_dialogue_from_json`) and also opens in the graphical editor:
@@ -160,6 +187,8 @@ Dialogue-Tree-Visualizer/
   core/
     dialogue_tree.py   # unified model + schema v1 load/save with legacy migration
     validation.py      # structured validation issues
+    validate.py        # command-line validation (several files, --json)
+    session.py         # dirty state, panel edit rules, autosave drafts
     layout.py          # BFS levels and canvas positions
   ui/
     main_window.py     # Tkinter editor: canvas, side panel, search, validation UI
@@ -178,7 +207,7 @@ Dialogue-Tree-Visualizer/
 
 ## Testing status
 
-68 automated tests: core load/save round-trips, legacy `id` migration, duplicate IDs, strict-loading errors (unknown fields, repeated JSON keys, BOM, stale legacy positions), save validation and permissions, structured validation, layout (orphans, wide levels, missing start), console entry point, and GUI tests (open/edit/save/reload, bad file keeps current tree, rename conflicts, delete/undo/validate) that run under Xvfb.
+Automated tests (143) cover the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, and the editor in a real window (under Xvfb).
 
 ```bash
 pip install -e ".[dev]"
@@ -192,12 +221,11 @@ GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GU
 ## Limitations
 
 - Desktop only: the editor is a Tkinter application and needs a display. There is no web or command-line editing interface.
-- One graph at a time: the editor works on a single dialogue file, with no project or multi-file management and no autosave.
+- One graph at a time: the editor works on a single dialogue file, with no project or multi-file management.
 - Plain branching only: nodes carry speaker, text, and choices. There are no conditions, variables, flags, or scripting hooks, and no export format for a specific game engine.
 - Validation covers structure only (broken links, unreachable nodes, dead ends, empty speaker/text, duplicate choices, self-loops). It does not check writing quality.
-- There is no dirty-state/autosave protection yet: unsaved panel edits can still be lost when switching nodes or closing the window. This is the next planned stage.
-- The editor has no control for `is_ending`: it keeps the value from the file (clearing it when choices are added), and new nodes without choices show as dead ends.
-- A choice row missing its text or target is discarded on "apply changes".
+- Running two editors at once is not coordinated: the second may offer to recover the first one's live draft.
+- Autosave runs on a timer, so very recent input can be lost in a crash.
 - Performance with very large graphs has not been measured; every edit redraws the whole canvas.
 
 ## Related projects
