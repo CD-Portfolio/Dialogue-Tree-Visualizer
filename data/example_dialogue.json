@@ -1,1 +1,64 @@
-{"nodes":[{"choices":[{"next_node_id":"node_investigate","text":"I will investigate."},{"next_node_id":"node_decline","text":"I cannot help right now."}],"is_ending":false,"node_id":"node_start","speaker":"Villager","text":"Please help us. People have been disappearing in the woods."},{"choices":[],"is_ending":true,"node_id":"node_investigate","speaker":"Hero","text":"Show me where the last person was seen."},{"choices":[],"is_ending":true,"node_id":"node_decline","speaker":"Villager","text":"Then we have nowhere else to turn."}],"schema_version":1,"start_node_id":"node_start","title":"Village Request"}
+{
+  "schema_version": 2,
+  "title": "Village Request",
+  "start_node_id": "node_start",
+  "variables": {
+    "trust": 0,
+    "has_map": false
+  },
+  "nodes": [
+    {
+      "node_id": "node_start",
+      "speaker": "Villager",
+      "text": "Please help us. People have been disappearing in the woods.",
+      "is_ending": false,
+      "choices": [
+        {
+          "text": "I will investigate.",
+          "next_node_id": "node_investigate",
+          "effects": [
+            "trust += 1"
+          ]
+        },
+        {
+          "text": "Show me the map first.",
+          "next_node_id": "node_map",
+          "condition": "not has_map",
+          "effects": [
+            "has_map = true"
+          ]
+        },
+        {
+          "text": "I cannot help right now.",
+          "next_node_id": "node_decline"
+        }
+      ]
+    },
+    {
+      "node_id": "node_map",
+      "speaker": "Villager",
+      "text": "Here. The last tracks were by the river.",
+      "is_ending": false,
+      "choices": [
+        {
+          "text": "Then I will start there.",
+          "next_node_id": "node_investigate"
+        }
+      ]
+    },
+    {
+      "node_id": "node_investigate",
+      "speaker": "Hero",
+      "text": "Show me where the last person was seen.",
+      "is_ending": true,
+      "choices": []
+    },
+    {
+      "node_id": "node_decline",
+      "speaker": "Villager",
+      "text": "Then we have nowhere else to turn.",
+      "is_ending": true,
+      "choices": []
+    }
+  ]
+}

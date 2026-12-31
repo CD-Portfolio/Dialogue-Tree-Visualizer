@@ -41,7 +41,7 @@ class TestRoundTrip(unittest.TestCase):
             loaded = load_dialogue_from_json(path)
             self.assertIn("Геральт", loaded.nodes["start"].text)
             data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(data["schema_version"], 1)
+            self.assertEqual(data["schema_version"], 2)
             self.assertIn("node_id", data["nodes"][0])
             self.assertNotIn("id", data["nodes"][0])
 

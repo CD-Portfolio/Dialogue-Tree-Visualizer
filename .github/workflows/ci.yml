@@ -31,6 +31,11 @@ jobs:
         run: python main.py
       - name: Validation CLI on the example file
         run: python -m core.validate data/example_dialogue.json
+      - name: Export CLI on the example file
+        run: |
+          for f in qa localisation yarn ink; do
+            python -m core.exporter data/example_dialogue.json --format "$f" -o "$RUNNER_TEMP/out.$f"
+          done
 
   gui-smoke:
     runs-on: ubuntu-latest

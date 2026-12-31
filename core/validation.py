@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .dialogue_tree import DialogueTree
+from .logic import LogicError, check_variables, condition_problem, effect_problems
 
 ERROR = "error"
 WARNING = "warning"
@@ -30,6 +31,11 @@ def validate_tree(tree: DialogueTree) -> list[Issue]:
     """Return all structural issues in ``tree`` (empty list means healthy)."""
     issues: list[Issue] = []
     node_ids = set(tree.nodes)
+    try:
+        variables = check_variables(tree.variables)
+    except LogicError as exc:
+        variables = {}
+        issues.append(Issue(ERROR, "invalid_variables", None, str(exc)))
 
     if tree.nodes and tree.start_node_id not in node_ids:
         issues.append(
@@ -59,6 +65,14 @@ def validate_tree(tree: DialogueTree) -> list[Issue]:
                     Issue(INFO, "self_loop", node_id, "choice points back to itself")
                 )
             seen_targets[choice.next_node_id] = seen_targets.get(choice.next_node_id, 0) + 1
+            problem = condition_problem(choice.condition, variables)
+            if problem:
+                issues.append(Issue(ERROR, "invalid_condition", node_id,
+                                    f"choice {choice.text!r} condition "
+                                    f"{choice.condition!r}: {problem}"))
+            for problem in effect_problems(choice.effects, variables):
+                issues.append(Issue(ERROR, "invalid_effect", node_id,
+                                    f"choice {choice.text!r} effect {problem}"))
         for target, count in seen_targets.items():
             if count > 1:
                 issues.append(
@@ -69,6 +83,11 @@ def validate_tree(tree: DialogueTree) -> list[Issue]:
                         f"{count} choices point to {target!r}",
                     )
                 )
+        if node.choices and not node.is_ending and all(
+                c.condition.strip() for c in node.choices):
+            issues.append(Issue(WARNING, "all_conditional", node_id,
+                                "every choice has a condition; the player "
+                                "could get stuck here"))
         if not node.choices and not node.is_ending:
             issues.append(
                 Issue(

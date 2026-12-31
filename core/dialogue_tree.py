@@ -1,13 +1,14 @@
-"""Unified dialogue model and JSON schema (version 1).
+"""Unified dialogue model and JSON schema (version 2).
 
 This module is the single source of truth for the dialogue data model.
 The Tkinter editor, the console entry point and the tests all use these
 classes; there is no second copy of the model in the UI layer.
 
-Schema v1 (what :func:`save_dialogue_to_json` writes)::
+Schema v2 (what :func:`save_dialogue_to_json` writes)::
 
     {
-      "schema_version": 1,
+      "schema_version": 2,
+      "variables": {"has_key": false, "gold": 0},
       "title": "Village Request",
       "start_node_id": "node_start",
       "nodes": [
@@ -16,16 +17,21 @@ Schema v1 (what :func:`save_dialogue_to_json` writes)::
           "speaker": "Villager",
           "text": "Please help us.",
           "is_ending": false,
-          "choices": [{"text": "I will help.", "next_node_id": "node_end"}]
+          "choices": [{"text": "I will help.", "next_node_id": "node_end",
+                           "condition": "gold >= 3", "effects": ["gold -= 3"]}]
         }
       ],
       "layout": {"positions": {"node_start": {"x1": 0, "y1": 0, "x2": 200, "y2": 108}}}
     }
 
-Legacy files written by the old editor are still accepted on load: nodes
-may use ``id`` instead of ``node_id`` and positions may sit in a top-level
-``positions`` object instead of ``layout.positions``. Saving always writes
-schema v1, so opening and re-saving a legacy file migrates it.
+Schema v1 files and legacy files written by the old editor are still
+accepted on load: nodes may use ``id`` instead of ``node_id`` and positions
+may sit in a top-level ``positions`` object instead of ``layout.positions``.
+They load with no variables and unconditional choices. Saving always writes
+schema v2, so opening and re-saving an old file migrates it. ``variables``
+holds initial bool/int/string values; a choice may carry a ``condition``
+string and an ``effects`` list (see ``core.logic`` - no ``eval`` anywhere).
+Empty conditions and effect lists are omitted on save.
 
 Loading is strict and all-or-nothing: a malformed file raises
 :class:`DialogueFormatError` with the path of the offending field and no
@@ -49,12 +55,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+READABLE_VERSIONS = (1, 2)
 
-TOP_KEYS = {"schema_version", "title", "start_node_id", "nodes", "layout"}
+TOP_KEYS = {"schema_version", "title", "start_node_id", "variables", "nodes", "layout"}
+V1_TOP_KEYS = {"schema_version", "title", "start_node_id", "nodes", "layout"}
 LEGACY_TOP_KEYS = {"title", "start_node_id", "nodes", "positions"}
 NODE_KEYS = {"node_id", "id", "speaker", "text", "is_ending", "choices"}
-CHOICE_KEYS = {"text", "next_node_id"}
+CHOICE_KEYS = {"text", "next_node_id", "condition", "effects"}
+V1_CHOICE_KEYS = {"text", "next_node_id"}
 
 
 class DialogueFormatError(ValueError):
@@ -67,9 +76,16 @@ class Choice:
 
     text: str
     next_node_id: str
+    condition: str = ""
+    effects: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {"text": self.text, "next_node_id": self.next_node_id}
+        data = {"text": self.text, "next_node_id": self.next_node_id}
+        if self.condition:
+            data["condition"] = self.condition
+        if self.effects:
+            data["effects"] = list(self.effects)
+        return data
 
 
 @dataclass
@@ -82,8 +98,10 @@ class DialogueNode:
     choices: list[Choice] = field(default_factory=list)
     is_ending: bool = False
 
-    def add_choice(self, choice_text: str, next_node_id: str) -> Choice:
-        choice = Choice(text=choice_text, next_node_id=next_node_id)
+    def add_choice(self, choice_text: str, next_node_id: str,
+                   condition: str = "", effects: list[str] | None = None) -> Choice:
+        choice = Choice(text=choice_text, next_node_id=next_node_id,
+                        condition=condition, effects=list(effects or []))
         self.choices.append(choice)
         return choice
 
@@ -107,7 +125,10 @@ class DialogueTree:
     nodes: dict[str, DialogueNode] = field(default_factory=dict)
     start_node_id: str | None = None
     positions: dict[str, dict[str, float]] = field(default_factory=dict)
+    variables: dict = field(default_factory=dict)
     schema_version: int = SCHEMA_VERSION
+    # version the tree was loaded from (1/legacy migrate to 2 on save)
+    loaded_version: int = field(default=SCHEMA_VERSION, compare=False)
 
     def add_node(self, node: DialogueNode) -> DialogueNode:
         """Add ``node``; duplicate IDs are an error, never a silent overwrite."""
@@ -130,12 +151,13 @@ class DialogueTree:
 # --------------------------------------------------------------------------
 
 def tree_to_dict(tree: DialogueTree) -> dict:
-    """Return the schema-v1 dict for ``tree`` (validating consistency first)."""
+    """Return the schema-v2 dict for ``tree`` (validating consistency first)."""
     _validate_tree_object(tree)
     data: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "title": tree.title,
         "start_node_id": tree.start_node_id,
+        "variables": dict(tree.variables),
         "nodes": [node.to_dict() for node in tree.nodes.values()],
     }
     if tree.positions:
@@ -154,6 +176,11 @@ def _validate_tree_object(tree: DialogueTree) -> None:
             f"this build writes version {SCHEMA_VERSION}"
         )
     _require_str(tree.title, "title")
+    from .logic import LogicError, check_variables
+    try:
+        check_variables(tree.variables)
+    except LogicError as exc:
+        raise DialogueFormatError(f"variables: {exc}") from exc
     if not isinstance(tree.nodes, dict):
         raise DialogueFormatError("nodes must be a dict")
     for key, node in tree.nodes.items():
@@ -178,6 +205,13 @@ def _validate_tree_object(tree: DialogueTree) -> None:
             _require_str(choice.text, f"nodes[{key!r}].choices[{i}].text")
             _require_str(choice.next_node_id,
                          f"nodes[{key!r}].choices[{i}].next_node_id", allow_empty=False)
+            _require_str(choice.condition, f"nodes[{key!r}].choices[{i}].condition")
+            if not isinstance(choice.effects, list) or not all(
+                    isinstance(e, str) for e in choice.effects):
+                raise DialogueFormatError(
+                    f"nodes[{key!r}].choices[{i}].effects must be a list of strings")
+            for effect in choice.effects:
+                _require_str(effect, f"nodes[{key!r}].choices[{i}].effects")
     if tree.nodes:
         if tree.start_node_id is None:
             raise DialogueFormatError("start_node_id is required when the tree has nodes")
@@ -249,16 +283,28 @@ def tree_from_dict(data: Any) -> DialogueTree:
     if not isinstance(data, dict):
         raise DialogueFormatError("top level must be a JSON object")
 
-    version = data.get("schema_version", SCHEMA_VERSION)
+    legacy = "schema_version" not in data and "layout" not in data
+    version = data.get("schema_version", 1 if legacy else SCHEMA_VERSION)
     if isinstance(version, bool) or not isinstance(version, int):
         raise DialogueFormatError("schema_version must be an integer")
-    if version != SCHEMA_VERSION:
+    if version not in READABLE_VERSIONS:
         raise DialogueFormatError(
-            f"unsupported schema_version {version}; this build reads version {SCHEMA_VERSION}"
+            f"unsupported schema_version {version}; "
+            f"this build reads versions {READABLE_VERSIONS}"
         )
 
-    legacy = "schema_version" not in data and "layout" not in data
-    _reject_unknown(data, LEGACY_TOP_KEYS if legacy else TOP_KEYS, "top level")
+    if legacy:
+        _reject_unknown(data, LEGACY_TOP_KEYS, "top level")
+    else:
+        _reject_unknown(data, TOP_KEYS if version == 2 else V1_TOP_KEYS, "top level")
+
+    variables: dict = {}
+    if version == 2 and "variables" in data:
+        from .logic import LogicError, check_variables
+        try:
+            variables = check_variables(data["variables"])
+        except LogicError as exc:
+            raise DialogueFormatError(f"variables: {exc}") from exc
 
     title = _require_str(data.get("title", "Untitled"), "title")
 
@@ -268,7 +314,7 @@ def tree_from_dict(data: Any) -> DialogueTree:
     if not isinstance(raw_nodes, list):
         raise DialogueFormatError("nodes must be a list")
 
-    tree = DialogueTree(title=title)
+    tree = DialogueTree(title=title, variables=variables, loaded_version=version)
     for i, raw in enumerate(raw_nodes):
         path = f"nodes[{i}]"
         if not isinstance(raw, dict):
@@ -283,7 +329,7 @@ def tree_from_dict(data: Any) -> DialogueTree:
         node = DialogueNode(
             node_id=node_id, speaker=speaker, text=text, is_ending=is_ending
         )
-        node.choices = _choices_from(raw.get("choices", []), path)
+        node.choices = _choices_from(raw.get("choices", []), path, version)
         if node_id in tree.nodes:
             raise DialogueFormatError(f"{path}: duplicate node_id {node_id!r}")
         tree.nodes[node_id] = node
@@ -304,7 +350,7 @@ def tree_from_dict(data: Any) -> DialogueTree:
 
 
 def _node_id_from(raw: dict, path: str) -> str:
-    """Accept ``node_id`` (schema v1) or legacy ``id``; reject conflicts."""
+    """Accept ``node_id`` (schema v1/v2) or legacy ``id``; reject conflicts."""
     node_id = raw.get("node_id")
     legacy_id = raw.get("id")
     if node_id is not None and legacy_id is not None and node_id != legacy_id:
@@ -317,7 +363,7 @@ def _node_id_from(raw: dict, path: str) -> str:
     return _require_str(value, f"{path}.node_id", allow_empty=False)
 
 
-def _choices_from(raw_choices: Any, path: str) -> list[Choice]:
+def _choices_from(raw_choices: Any, path: str, version: int = SCHEMA_VERSION) -> list[Choice]:
     if not isinstance(raw_choices, list):
         raise DialogueFormatError(f"{path}.choices must be a list")
     choices = []
@@ -325,17 +371,23 @@ def _choices_from(raw_choices: Any, path: str) -> list[Choice]:
         cpath = f"{path}.choices[{j}]"
         if not isinstance(raw, dict):
             raise DialogueFormatError(f"{cpath} must be an object")
-        _reject_unknown(raw, CHOICE_KEYS, cpath)
+        _reject_unknown(raw, CHOICE_KEYS if version == 2 else V1_CHOICE_KEYS, cpath)
         if "text" not in raw:
             raise DialogueFormatError(f"{cpath}.text is required")
         if "next_node_id" not in raw:
             raise DialogueFormatError(f"{cpath}.next_node_id is required")
+        effects = raw.get("effects", [])
+        if not isinstance(effects, list) or not all(
+                isinstance(e, str) for e in effects):
+            raise DialogueFormatError(f"{cpath}.effects must be a list of strings")
         choices.append(
             Choice(
                 text=_require_str(raw["text"], f"{cpath}.text"),
                 next_node_id=_require_str(
                     raw["next_node_id"], f"{cpath}.next_node_id", allow_empty=False
                 ),
+                condition=_require_str(raw.get("condition", ""), f"{cpath}.condition"),
+                effects=[_require_str(e, f"{cpath}.effects") for e in effects],
             )
         )
     return choices
@@ -367,7 +419,7 @@ def _unique_object(pairs: list) -> dict:
 
 
 def load_dialogue_from_json(filepath: str | os.PathLike) -> DialogueTree:
-    """Load a dialogue tree from a JSON file (schema v1 or legacy editor format).
+    """Load a dialogue tree from a JSON file (schema v1/v2 or legacy format).
 
     ``FileNotFoundError``/other ``OSError`` propagate unchanged; invalid JSON
     and schema violations raise :class:`DialogueFormatError`.
@@ -387,7 +439,7 @@ def load_dialogue_from_json(filepath: str | os.PathLike) -> DialogueTree:
 
 
 def save_dialogue_to_json(tree: DialogueTree, filepath: str | os.PathLike) -> Path:
-    """Write ``tree`` as schema v1 JSON, atomically (temp file + replace)."""
+    """Write ``tree`` as schema v2 JSON, atomically (temp file + replace)."""
     path = Path(filepath)
     payload = json.dumps(tree_to_dict(tree), indent=4, ensure_ascii=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -18,12 +18,21 @@ DEFAULT_FILE = Path(__file__).resolve().parent / "data" / "example_dialogue.json
 
 def print_dialogue_tree(tree: DialogueTree) -> None:
     print(f"\n=== {tree.title} ===")
-    print(f"Starting node: {tree.start_node_id}\n")
+    print(f"Starting node: {tree.start_node_id}")
+    if tree.variables:
+        shown = ", ".join(f"{k}={v!r}" for k, v in tree.variables.items())
+        print(f"Variables: {shown}")
+    print()
     for node_id, node in tree.nodes.items():
         print(f"({node_id}) [{node.speaker}] - {node.text}")
         if node.choices:
             for i, choice in enumerate(node.choices, 1):
-                print(f"  {i}. {choice.text} -> {choice.next_node_id}")
+                line = f"  {i}. {choice.text} -> {choice.next_node_id}"
+                if choice.condition:
+                    line += f"  [if {choice.condition}]"
+                if choice.effects:
+                    line += f"  [do {'; '.join(choice.effects)}]"
+                print(line)
         else:
             print("  (End of dialogue)")
         print()

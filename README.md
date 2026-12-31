@@ -17,11 +17,39 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 - Right-click context menu on a node: rename, duplicate, set as start node, delete, jump to start
 - The start node is marked on the canvas, and the start node cannot be deleted
 - Automatic level-by-level layout (breadth-first from the start node) when a loaded file has no saved positions
+- Choice targets are picked from a searchable drop-down of node IDs; "+ node" beside a choice creates a new node and links the choice to it
+- Multi-select with Shift-click or by dragging a selection rectangle on empty canvas; drag moves the whole selection, arrow keys nudge it by 10 px
+- Copy/paste (Ctrl+C / Ctrl+V) of a selected subgraph: pasted IDs are renamed (`_copy`, `_copy2`, ...) and links inside the copied set are remapped, links outside keep their target, and variables the copied choices mention are declared if missing (existing declarations win)
+- Delete key (and deleting several nodes) asks for confirmation; the start node is always kept
+- Keyboard: Delete, F2 inline rename, Ctrl+Shift+Z redo, arrow keys move the selection, Home fits the whole graph to the view
+- Node ID format is checked while typing: letters, digits, `_` or `-`, starting with a letter (unchanged legacy IDs in old files still load and edit)
 
 ### Navigation and search
 
 - Search window (Ctrl+F) matching node ID, speaker, dialogue text, or choice text
 - Double-click or Enter on a search result to jump the view to that node
+
+### Variables, conditions and effects
+
+- "variables" declares initial values, one per line: `gold = 0`, `has_key = false`, `name = "Mira"` (bool, int and string only)
+- Each choice row has `if` (condition) and `do` (effects, separated by `;`) fields, for example `if gold >= 3 and not has_key`, `do gold -= 3; has_key = true`
+- The expression language is parsed by hand in `core/logic.py` - no `eval`, no function calls. Comparisons, `and`/`or`/`not`, parentheses and `+ - *` arithmetic are supported; unknown variables and type mismatches are validation errors, not runtime surprises. Expressions are bounded (length, nesting, 32-bit int range) so hostile input fails cleanly instead of exhausting the parser
+
+### Playtest
+
+- "playtest" opens a player window starting at the start node: speaker, line, and a button per choice
+- Choices whose condition is false are disabled with the reason shown; effects are applied when a choice is taken, and the current variable values are displayed
+- History of visited nodes, back and restart buttons; back also rolls variable values back to before that choice, restart resets them. The current node is outlined in gold on the canvas
+- Statistics: visited/total nodes, endings reached, steps taken (visited and endings accumulate across restarts)
+- A choice pointing at a missing node shows a clear broken-link error in the window instead of crashing
+
+### Export
+
+- "export…" in the editor, or `python -m core.exporter story.json --format qa|localisation|yarn|ink [-o OUT] [--force]`
+- `qa` writes Dialogue QA Evaluator entries and `localisation` writes Dialogue Localisation Tool lines (node lines and choice labels, with condition/effects in the context); both also work on a broken tree
+- `yarn` and `ink` write playable Yarn Spinner / Ink scripts with declared variables, conditional choices and effects; they refuse a tree with validation errors. Text is escaped for each engine (braces, brackets, comment/command markers, line-leading syntax), node IDs that are not valid identifiers are renamed with a warning, choices on an ending node are reported as omitted, and an Ink node whose choices are all conditional gets a fallback `+ -> END` so the story cannot deadlock. Shapes Ink cannot express (reserved or knot-colliding variable names, quotes/backslashes in string values) are refused with a reason
+- QA/localisation line IDs must be unique; a node named like a generated choice ID is refused instead of producing colliding lines
+- Exit codes: 0 written, 1 cannot export in that format, 2 file or usage error. An existing output file needs `--force`, the input file itself is never overwritten, and writes are atomic (temp file, then rename)
 
 ### Validation
 
@@ -31,12 +59,13 @@ The validate action reports structural problems:
 - Missing start node, and unreachable nodes that cannot be reached from the start
 - Dead ends: nodes with no choices that are not marked `"is_ending": true`
 - Empty speaker or text, duplicate choices to the same target, and self-loops
+- Invalid conditions or effects (unknown variable, type mismatch, syntax), and nodes where every choice is conditional
 
 Nodes with errors or warnings are highlighted on the canvas and the highlights update live as you edit. The validation report lists every structured issue; double-clicking an issue (or pressing Enter) jumps to its node. Validation logic lives in `core/validation.py` and returns structured issues (severity, code, node_id, message).
 
 ### History
 
-- Undo (Ctrl+Z) and redo (Ctrl+Y)
+- Undo (Ctrl+Z) and redo (Ctrl+Y or Ctrl+Shift+Z)
 - Snapshot-based history covering node data, start node, and positions, keeping up to 60 undo states
 
 ### Data management
@@ -143,29 +172,65 @@ This example matches the format loaded by `core/dialogue_tree.py` (`load_dialogu
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "title": "Village Request",
   "start_node_id": "node_start",
+  "variables": {
+    "trust": 0,
+    "has_map": false
+  },
   "nodes": [
     {
       "node_id": "node_start",
       "speaker": "Villager",
       "text": "Please help us. People have been disappearing in the woods.",
+      "is_ending": false,
       "choices": [
-        { "text": "I will investigate.", "next_node_id": "node_investigate" },
-        { "text": "I cannot help right now.", "next_node_id": "node_decline" }
+        {
+          "text": "I will investigate.",
+          "next_node_id": "node_investigate",
+          "effects": [
+            "trust += 1"
+          ]
+        },
+        {
+          "text": "Show me the map first.",
+          "next_node_id": "node_map",
+          "condition": "not has_map",
+          "effects": [
+            "has_map = true"
+          ]
+        },
+        {
+          "text": "I cannot help right now.",
+          "next_node_id": "node_decline"
+        }
+      ]
+    },
+    {
+      "node_id": "node_map",
+      "speaker": "Villager",
+      "text": "Here. The last tracks were by the river.",
+      "is_ending": false,
+      "choices": [
+        {
+          "text": "Then I will start there.",
+          "next_node_id": "node_investigate"
+        }
       ]
     },
     {
       "node_id": "node_investigate",
       "speaker": "Hero",
       "text": "Show me where the last person was seen.",
+      "is_ending": true,
       "choices": []
     },
     {
       "node_id": "node_decline",
       "speaker": "Villager",
       "text": "Then we have nowhere else to turn.",
+      "is_ending": true,
       "choices": []
     }
   ]
@@ -174,10 +239,10 @@ This example matches the format loaded by `core/dialogue_tree.py` (`load_dialogu
 
 Format notes:
 
-- `schema_version` is currently `1`. `title` is the name of the dialogue, and `start_node_id` must match the `node_id` of one of the nodes.
-- Each node has `node_id`, `speaker`, `text`, `is_ending`, and `choices`. Each choice has `text` (the label shown to the player) and `next_node_id` (the node it leads to).
+- `schema_version` is currently `2`. `variables` holds initial bool/int/string values; a choice may carry a `condition` string and an `effects` list (omitted when empty). Schema v1 files still load and migrate to v2 on save. `title` is the name of the dialogue, and `start_node_id` must match the `node_id` of one of the nodes.
+- Each node has `node_id`, `speaker`, `text`, `is_ending`, and `choices`. Each choice has `text` (the label shown to the player), `next_node_id` (the node it leads to), and optionally `condition` / `effects`.
 - The editor saves canvas coordinates under `layout.positions`, keyed by node ID.
-- Legacy files from older editor versions (node identifier as `id`, top-level `positions`) still load and are migrated to schema v1 on the next save.
+- Legacy files from older editor versions (node identifier as `id`, top-level `positions`) and schema v1 files still load and are migrated to schema v2 on the next save. A v1 file cannot contain `variables`, `condition` or `effects` - those fields are unknown there and rejected.
 - Loading is strict and all-or-nothing: duplicate node IDs, repeated JSON keys, unknown fields (they would be lost on re-save), a missing start node, malformed choices or wrong types raise `DialogueFormatError` naming the offending field, and the current graph is never replaced by a partial load. A UTF-8 BOM is accepted, and stale legacy canvas positions for deleted nodes are ignored. Broken choice links still load so they can be fixed in the editor; validation reports them. Saving validates the tree first and writes atomically, preserving the existing file's permissions.
 
 ## Architecture
@@ -185,10 +250,14 @@ Format notes:
 ```text
 Dialogue-Tree-Visualizer/
   core/
-    dialogue_tree.py   # unified model + schema v1 load/save with legacy migration
+    dialogue_tree.py   # unified model + schema v2 load/save, v1/legacy migration
+    logic.py           # variables, conditions, effects (hand-written parser, no eval)
+    exporter.py        # QA / localisation / Yarn / Ink export + CLI
     validation.py      # structured validation issues
     validate.py        # command-line validation (several files, --json)
     session.py         # dirty state, panel edit rules, autosave drafts
+    editing.py         # ID format, selection rectangle, copy/paste subgraph
+    playtest.py        # playtest session: walk, conditions, effects, rollback
     layout.py          # BFS levels and canvas positions
   ui/
     main_window.py     # Tkinter editor: canvas, side panel, search, validation UI
@@ -207,7 +276,7 @@ Dialogue-Tree-Visualizer/
 
 ## Testing status
 
-Automated tests (143) cover the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, and the editor in a real window (under Xvfb).
+Automated tests (248) cover variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
 
 ```bash
 pip install -e ".[dev]"
@@ -222,11 +291,14 @@ GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GU
 
 - Desktop only: the editor is a Tkinter application and needs a display. There is no web or command-line editing interface.
 - One graph at a time: the editor works on a single dialogue file, with no project or multi-file management.
-- Plain branching only: nodes carry speaker, text, and choices. There are no conditions, variables, flags, or scripting hooks, and no export format for a specific game engine.
-- Validation covers structure only (broken links, unreachable nodes, dead ends, empty speaker/text, duplicate choices, self-loops). It does not check writing quality.
+- Conditions and effects are a small expression language (comparisons, boolean logic, `+ - *`, assignment); there are no functions, floats, or scripting hooks beyond that. Ink export was checked on 31 December 2026 by compiling and playing generated stories (including escaped text, conditional choices, effects and the all-conditional fallback) with inkjs 2.4.1; that is a manual check, not part of CI. Yarn export is regression-tested as text only and was not compiled by Yarn Spinner in this build.
+- Validation covers structure and logic syntax/types; reachability ignores conditions, so a choice that can never become true is not detected. It does not check writing quality.
 - Running two editors at once is not coordinated: the second may offer to recover the first one's live draft.
 - Autosave runs on a timer, so very recent input can be lost in a crash.
 - Performance with very large graphs has not been measured; every edit redraws the whole canvas.
+- Copy/paste uses an internal clipboard only; it does not exchange nodes with other applications or editor windows.
+- The single-node "delete node" button deletes immediately; confirmation is asked for the Delete key and for deleting several nodes at once.
+- Playtest reads the live tree: editing nodes while the playtest window is open is reflected on the next playtest action, not instantly.
 
 ## Related projects
 

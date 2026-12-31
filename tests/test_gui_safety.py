@@ -194,7 +194,7 @@ def test_autosave_and_recovery(editor, dialogs, tmp_path):
     add_row(editor, "half typed")
     act(editor, "autosave_now")
     crashed = editor.autosave.path
-    assert read_draft(crashed).panel.rows == (("half typed", ""),)
+    assert read_draft(crashed).panel.rows == (("half typed", "", "", ""),)
 
     editor.window.destroy()  # simulated crash: no close handling
     editor.main(start_mainloop=False, autosave_dir=tmp_path / "drafts")

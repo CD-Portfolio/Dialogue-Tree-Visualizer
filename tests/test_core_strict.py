@@ -59,7 +59,7 @@ def test_stale_legacy_positions_are_ignored(write, legacy):
     (doc(node(text="\ud800")), "surrogate"),
     (doc(node(), 123), r"nodes\[1\] must be an object"),
     (doc(start_node_id="zz"), "does not match"),
-    (doc(schema_version=2), "unsupported schema_version"),
+    (doc(schema_version=3), "unsupported schema_version"),
     (doc(layout={"positions": {"zz": {}}}), "unknown node"),
     (doc(layout={"positions": {"a": {"x1": 10**400, "y1": 0, "x2": 1, "y2": 1}}}), "finite"),
     ({"title": "t"}, "nodes is required"),

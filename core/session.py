@@ -5,6 +5,7 @@ No Tkinter here, so all of these rules are testable without a display.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -15,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from .editing import NODE_ID_HINT, valid_node_id
+from .logic import condition_problem, effect_problems, split_effects
 from .dialogue_tree import (
     Choice,
     DialogueFormatError,
@@ -59,13 +62,25 @@ class DocumentState:
 
 @dataclass(frozen=True)
 class PanelState:
-    """Raw widget values of the node panel."""
+    """Raw widget values of the node panel.
+
+    Rows are ``(text, target, condition, effects)`` where effects is one
+    ``;``-separated text field. Older 2-cell rows are padded, so drafts
+    and callers from before stage 7 keep working.
+    """
 
     node_id: str
     speaker: str
     text: str
-    rows: tuple[tuple[str, str], ...]
+    rows: tuple[tuple[str, str, str, str], ...]
     is_ending: bool
+
+    def __post_init__(self) -> None:
+        padded = tuple(
+            (row[0], row[1], row[2] if len(row) > 2 else "",
+             row[3] if len(row) > 3 else "")
+            for row in self.rows)
+        object.__setattr__(self, "rows", padded)
 
 
 class PanelError(ValueError):
@@ -81,20 +96,32 @@ def panel_problems(tree: DialogueTree, node_id: str,
     new_id = current.node_id.strip()
     if not new_id:
         problems.append("The node ID is empty.")
+    elif new_id != node_id and not valid_node_id(new_id):
+        problems.append(f"Invalid node ID '{new_id}'. {NODE_ID_HINT}")
     elif new_id != node_id and new_id in tree.nodes:
         problems.append(f"A node with ID '{new_id}' already exists.")
 
     unchanged = set(loaded.rows)  # rows from the file stay valid as they were
     filled = False
-    for number, (text, target) in enumerate(current.rows):
+    for number, (text, target, condition, effects) in enumerate(current.rows):
         has_text, has_target = bool(text.strip()), bool(target.strip())
-        filled = filled or has_text or has_target
-        if (text, target) in unchanged and has_target:
+        has_logic = bool(condition.strip() or effects.strip())
+        filled = filled or has_text or has_target or has_logic
+        if (text, target, condition, effects) in unchanged and has_target:
             continue
         if has_text and not has_target:
             problems.append(f"Choice {number} has text but no target node.")
         elif has_target and not has_text:
             problems.append(f"Choice {number} has a target but no text.")
+        elif has_logic and not has_text and not has_target:
+            problems.append(
+                f"Choice {number} has a condition or effect but no text or target.")
+        if has_text and has_target:
+            problem = condition_problem(condition.strip(), tree.variables)
+            if problem:
+                problems.append(f"Choice {number} condition: {problem}")
+            for problem in effect_problems(split_effects(effects), tree.variables):
+                problems.append(f"Choice {number} effect {problem}")
 
     edited = current.rows != loaded.rows or current.is_ending != loaded.is_ending
     if current.is_ending and filled and edited:
@@ -119,9 +146,24 @@ def apply_panel(tree: DialogueTree, node_id: str,
     if current.text != loaded.text:
         node.text = current.text.strip()
     if current.rows != loaded.rows:
-        node.choices = [Choice(text.strip(), target.strip())
-                        for text, target in current.rows
-                        if text.strip() or target.strip()]
+        # A row the user did not touch keeps its original Choice exactly,
+        # including spacing inside condition/effects the panel would
+        # otherwise normalise away when a neighbouring row is edited.
+        originals = {}
+        if len(loaded.rows) == len(node.choices):
+            for row, choice in zip(loaded.rows, node.choices):
+                originals.setdefault(row, []).append(choice)
+        rebuilt = []
+        for row in current.rows:
+            text, target, condition, effects = row
+            if not (text.strip() or target.strip()):
+                continue
+            if originals.get(row):
+                rebuilt.append(copy.deepcopy(originals[row].pop(0)))
+            else:
+                rebuilt.append(Choice(text.strip(), target.strip(),
+                                      condition.strip(), split_effects(effects)))
+        node.choices = rebuilt
     node.is_ending = current.is_ending
     new_id = current.node_id.strip()
     if new_id != node_id:
@@ -249,11 +291,12 @@ def _strict_panel(raw, path) -> PanelState:
         raise DialogueFormatError(f"{path}: draft panel.rows must be a list")
     rows = []
     for i, row in enumerate(raw["rows"]):
-        if (not isinstance(row, list) or len(row) != 2
+        if (not isinstance(row, list) or len(row) not in (2, 4)
                 or not all(isinstance(cell, str) for cell in row)):
             raise DialogueFormatError(
-                f"{path}: draft panel.rows[{i}] must be a [text, target] pair of strings")
-        rows.append((row[0], row[1]))
+                f"{path}: draft panel.rows[{i}] must be [text, target] or "
+                "[text, target, condition, effects] strings")
+        rows.append(tuple(row))
     return PanelState(raw["node_id"], raw["speaker"], raw["text"],
                       tuple(rows), raw["is_ending"])
 

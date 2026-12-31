@@ -30,6 +30,14 @@ from core.dialogue_tree import (  # noqa: E402
     save_dialogue_to_json,
     tree_from_dict,
 )
+from core.editing import (  # noqa: E402
+    NODE_ID_HINT,
+    copy_subgraph,
+    nodes_in_rect,
+    paste_subgraph,
+    unique_node_id,
+    valid_node_id,
+)
 from core.layout import compute_layout as _core_compute_layout  # noqa: E402
 from core.layout import compute_positions  # noqa: E402
 from core.session import (  # noqa: E402
@@ -43,6 +51,9 @@ from core.session import (  # noqa: E402
     rename_node,
     snapshot,
 )
+from core.exporter import ExportError, export_tree, write_export_text  # noqa: E402
+from core.logic import LogicError, format_variables, parse_variable_declarations  # noqa: E402
+from core.playtest import PlaytestSession  # noqa: E402
 from core.validation import validate_tree  # noqa: E402
 
 
@@ -121,12 +132,19 @@ def _startup_tree():
 
 def main(start_mainloop=True, autosave_dir=None):
     """Create the editor window. Returns the Tk root (for smoke tests)."""
-    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed
+    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed, selected_node_ids, _clipboard, _paste_count, _marquee, _playtest, _playtest_win, _playtest_widgets
     # ── WINDOW ────────────────────────────────────────────────────────────────────
     window = tk.Tk()
     window.geometry("1400x860")
     _title_job = _autosave_job = None
     _highlights_suppressed = False
+    selected_node_ids = set()
+    _clipboard = None
+    _paste_count = 0
+    _marquee = {"active": False, "x": 0, "y": 0, "shift": False}
+    _playtest = None
+    _playtest_win = None
+    _playtest_widgets = {}
     panel_baseline = None
     doc = DocumentState()
     autosave = Autosave(autosave_dir)
@@ -285,7 +303,7 @@ def main(start_mainloop=True, autosave_dir=None):
     zoom_row = tk.Frame(panel, bg=C["row"]); zoom_row.pack(fill=tk.X, padx=10, pady=6)
     zoom_lbl = tk.Label(zoom_row, text="100%", bg=C["row"], fg=C["text_mono"], font=MONO_SM)
     zoom_lbl.pack(side=tk.LEFT)
-    for sym, fn in [("⌂", lambda: reset_view()), ("-", lambda: zoom_at_center(1/ZOOM_STEP)), ("+", lambda: zoom_at_center(ZOOM_STEP))]:
+    for sym, fn in [("⌂", lambda: fit_to_view()), ("-", lambda: zoom_at_center(1/ZOOM_STEP)), ("+", lambda: zoom_at_center(ZOOM_STEP))]:
         b = tk.Label(zoom_row, text=sym, bg=C["section"], fg=C["blood"], font=MONO_SM,
                      padx=8, pady=2, cursor="hand2", relief=tk.FLAT,
                      highlightthickness=1, highlightbackground=C["border_mid"])
@@ -303,6 +321,8 @@ def main(start_mainloop=True, autosave_dir=None):
         [("💾 save",      lambda: save_current()),    ("📂 open json", lambda: open_json())],
         [("new dialogue", lambda: new_dialogue()),    ("save as",      lambda: save_json())],
         [("validate",     lambda: open_validate()),   ("undo (^Z)",    lambda: undo())],
+        [("▶ playtest",   lambda: open_playtest()),   ("fit view",     lambda: fit_to_view())],
+        [("variables",    lambda: open_variables()),  ("export…",      lambda: open_export())],
         [("delete node",  lambda: delete_node()),],
     ]:
         r = tk.Frame(act_frame, bg=C["panel"]); r.pack(fill=tk.X, pady=(0,3))
@@ -333,6 +353,20 @@ def main(start_mainloop=True, autosave_dir=None):
     pan_data         = {"active": False, "start_x": 0, "start_y": 0, "start_ox": 0.0, "start_oy": 0.0}
     ctrl_drag        = {"active": False}
 
+    # ── SELECTION ─────────────────────────────────────────────────────────────────
+    def set_selection(ids, primary=None):
+        global selected_node_id, selected_node_ids
+        selected_node_ids = {nid for nid in ids if nid in tree.nodes}
+        selected_node_id = primary if primary in selected_node_ids else (
+            next(iter(selected_node_ids), None))
+        if selected_node_id:
+            _load_node_to_panel(selected_node_id)
+        else:
+            _clear_panel()
+
+    def get_selected():
+        return set(selected_node_ids)
+
     # ── HISTORY ───────────────────────────────────────────────────────────────────
     _undo_stack, _redo_stack = [], []
 
@@ -344,7 +378,12 @@ def main(start_mainloop=True, autosave_dir=None):
         tree = tree_from_dict(snap)
         node_positions.clear()
         node_positions.update({nid: dict(p) for nid, p in tree.positions.items()})
+        selected_node_ids.intersection_update(tree.nodes)
         if selected_node_id in tree.nodes:
+            selected_node_ids.add(selected_node_id)
+            _load_node_to_panel(selected_node_id)
+        elif selected_node_ids:
+            selected_node_id = next(iter(selected_node_ids))
             _load_node_to_panel(selected_node_id)
         else:
             selected_node_id = None
@@ -372,12 +411,14 @@ def main(start_mainloop=True, autosave_dir=None):
 
     window.bind("<Control-z>", undo); window.bind("<Control-Z>", undo)
     window.bind("<Control-y>", redo); window.bind("<Control-Y>", redo)
+    window.bind("<Control-Shift-z>", redo); window.bind("<Control-Shift-Z>", redo)
 
     # ── PANEL EDITS ───────────────────────────────────────────────────────────────
     # Every action that reloads or clears the panel calls commit_panel() first.
     def panel_state():
         return PanelState(node_id_var.get(), speaker_var.get(), text_entry.get("1.0", "end-1c"),
-                          tuple((r["text_var"].get(), r["next_var"].get()) for r in choice_rows),
+                          tuple((r["text_var"].get(), r["next_var"].get(),
+                                 r["cond_var"].get(), r["fx_var"].get()) for r in choice_rows),
                           bool(ending_var.get()))
 
     def panel_pending():
@@ -403,6 +444,8 @@ def main(start_mainloop=True, autosave_dir=None):
         if new_id != old_id:
             node_positions[new_id] = node_positions.pop(old_id, {})
             _error_nodes.discard(old_id)
+            selected_node_ids.discard(old_id)
+            selected_node_ids.add(new_id)
             selected_node_id = new_id
         if _snapshot() != push_history_snapshot:
             _undo_stack.append(push_history_snapshot)
@@ -469,7 +512,7 @@ def main(start_mainloop=True, autosave_dir=None):
             _autosave_job = window.after(AUTOSAVE_MS, _autosave_tick)
 
     def offer_recovery():
-        global tree, selected_node_id
+        global tree, selected_node_id, selected_node_ids
         for path in autosave.other_drafts():
             try:
                 draft = read_draft(path)
@@ -488,12 +531,12 @@ def main(start_mainloop=True, autosave_dir=None):
             if not answer:
                 continue
             tree = draft.tree
-            selected_node_id = None
+            selected_node_id = None; selected_node_ids = set()
             doc.mark_unsaved()  # "save" must not overwrite a file without asking
             _undo_stack.clear(); _redo_stack.clear(); _error_nodes.clear()
             _clear_panel(); init_positions(); draw_all()
             if draft.panel and draft.panel_node_id in tree.nodes:
-                selected_node_id = draft.panel_node_id
+                selected_node_id = draft.panel_node_id; selected_node_ids = {selected_node_id}
                 _load_node_to_panel(selected_node_id)
                 _fill_panel(draft.panel)
                 draw_all()
@@ -574,7 +617,7 @@ def main(start_mainloop=True, autosave_dir=None):
             tag    = f"node_{nid}"
             tab_h  = _sw(22)
             tab_col = C["blood_dim"] if nid == tree.start_node_id else SPEAKER_TABS.get(node.speaker, C["blood"])
-            is_sel = nid == selected_node_id
+            is_sel = nid in selected_node_ids or nid == selected_node_id
             is_start = nid == tree.start_node_id
 
             if nid in _error_nodes:
@@ -582,6 +625,9 @@ def main(start_mainloop=True, autosave_dir=None):
                                          width=2, dash=(3,2), tags=(tag,))
             if is_sel:
                 canvas.create_rectangle(x1-3, y1-3, x2+3, y2+3, outline=C["blood"], width=2, tags=(tag,))
+            if _playtest is not None and nid == _playtest.current_id:
+                canvas.create_rectangle(x1-8, y1-8, x2+8, y2+8, outline=C["gold"],
+                                         width=3, tags=(tag,))
             if is_start:
                 canvas.create_rectangle(x1-6, y1-6, x2+6, y2+6, outline=C["blood"],
                                          width=1, dash=(4,3), tags=(tag,))
@@ -678,6 +724,25 @@ def main(start_mainloop=True, autosave_dir=None):
         cam.update(scale=1.0, offset_x=0.0, offset_y=0.0)
         zoom_lbl.config(text="100%"); draw_all()
 
+    def fit_to_view():
+        """Home: scale and centre the whole graph in the canvas."""
+        if not node_positions:
+            reset_view(); return False
+        cw = canvas.winfo_width() or CANVAS_W
+        ch = canvas.winfo_height() or CANVAS_H
+        min_x = min(pos["x1"] for pos in node_positions.values())
+        max_x = max(pos["x2"] for pos in node_positions.values())
+        min_y = min(pos["y1"] for pos in node_positions.values())
+        max_y = max(pos["y2"] for pos in node_positions.values())
+        scale = min((cw - 40) / max(1, max_x - min_x),
+                    (ch - 40) / max(1, max_y - min_y))
+        cam["scale"] = max(ZOOM_MIN, min(ZOOM_MAX, scale))
+        cam["offset_x"] = cw / 2 - (min_x + max_x) / 2 * cam["scale"]
+        cam["offset_y"] = ch / 2 - (min_y + max_y) / 2 * cam["scale"]
+        zoom_lbl.config(text=f"{int(cam['scale'] * 100)}%")
+        draw_all()
+        return True
+
     canvas.bind("<MouseWheel>", lambda e: _apply_zoom(ZOOM_STEP if e.delta > 0 else 1/ZOOM_STEP, e.x, e.y))
     canvas.bind("<Button-4>",   lambda e: _apply_zoom(ZOOM_STEP,   e.x, e.y))
     canvas.bind("<Button-5>",   lambda e: _apply_zoom(1/ZOOM_STEP, e.x, e.y))
@@ -711,14 +776,33 @@ def main(start_mainloop=True, autosave_dir=None):
         return None
 
     def _on_node_press(event):
-        global selected_node_id
+        global selected_node_id, selected_node_ids
         if ctrl_drag["active"]: return
         drag_data["node_id"] = None
-        if not _get_node_at(event.x, event.y) or not commit_panel(): return
         nid = _get_node_at(event.x, event.y)
-        if not nid: return
-        drag_data.update(node_id=nid, moved=False, last_sx=event.x, last_sy=event.y)
-        selected_node_id = nid; _load_node_to_panel(nid); draw_all()
+        if not nid or not commit_panel(): return
+        shift = bool(event.state & 0x0001)
+        if shift:
+            if nid in selected_node_ids:
+                selected_node_ids.remove(nid)
+                if selected_node_id == nid:
+                    selected_node_id = next(iter(selected_node_ids), None)
+                    if selected_node_id:
+                        _load_node_to_panel(selected_node_id)
+                    else:
+                        _clear_panel()
+            else:
+                selected_node_ids.add(nid)
+                selected_node_id = nid
+                _load_node_to_panel(nid)
+            panel_status.config(text=f"selected {len(selected_node_ids)} node(s)")
+            draw_all(); return
+        if nid not in selected_node_ids:
+            selected_node_ids = {nid}
+        selected_node_id = nid
+        drag_data.update(node_id=nid, node_ids=set(selected_node_ids),
+                         moved=False, last_sx=event.x, last_sy=event.y)
+        _load_node_to_panel(nid); draw_all()
 
     def _on_node_drag(event):
         nid = drag_data["node_id"]
@@ -727,20 +811,61 @@ def main(start_mainloop=True, autosave_dir=None):
         dx_w = (event.x - drag_data["last_sx"]) / cam["scale"]
         dy_w = (event.y - drag_data["last_sy"]) / cam["scale"]
         drag_data.update(last_sx=event.x, last_sy=event.y)
-        p = node_positions[nid]
-        node_positions[nid] = {"x1": p["x1"]+dx_w, "y1": p["y1"]+dy_w,
-                                "x2": p["x2"]+dx_w, "y2": p["y2"]+dy_w}
-        canvas.move(f"node_{nid}", event.x - drag_data["last_sx"] + dx_w*cam["scale"],
-                                   event.y - drag_data["last_sy"] + dy_w*cam["scale"])
-        canvas.delete("edge"); _draw_edges()
+        for move_id in drag_data.get("node_ids", {nid}):
+            pos = node_positions.get(move_id)
+            if pos:
+                node_positions[move_id] = {
+                    "x1": pos["x1"] + dx_w, "y1": pos["y1"] + dy_w,
+                    "x2": pos["x2"] + dx_w, "y2": pos["y2"] + dy_w}
+        draw_all()
 
     def _on_node_release(e):
         if drag_data.get("moved"): draw_all()
         drag_data["node_id"] = None
 
-    def _on_node_double_click(event):
-        nid = _get_node_at(event.x, event.y)
-        if not nid or nid != selected_node_id: return
+    def _on_canvas_press(event):
+        """Left-drag on empty canvas: marquee selection; plain click clears."""
+        if ctrl_drag["active"] or _get_node_at(event.x, event.y):
+            return
+        if not commit_panel(): return
+        _marquee.update(active=True, x=event.x, y=event.y,
+                        shift=bool(event.state & 0x0001), moved=False)
+
+    def _on_canvas_drag(event):
+        if not _marquee["active"]: return
+        _marquee["moved"] = True
+        canvas.delete("marquee")
+        canvas.create_rectangle(_marquee["x"], _marquee["y"], event.x, event.y,
+                                outline=C["blood"], dash=(4, 3), tags=("marquee",))
+
+    def _on_canvas_release(event):
+        global selected_node_id, selected_node_ids
+        if not _marquee["active"]: return
+        _marquee["active"] = False
+        canvas.delete("marquee")
+        if not _marquee["moved"]:
+            if not _marquee["shift"]:
+                selected_node_ids = set(); selected_node_id = None; _clear_panel()
+            draw_all(); return
+        x1, y1 = screen_to_world(_marquee["x"], _marquee["y"])
+        x2, y2 = screen_to_world(event.x, event.y)
+        found = nodes_in_rect(node_positions, x1, y1, x2, y2)
+        selected_node_ids = (selected_node_ids | found) if _marquee["shift"] else found
+        selected_node_id = next(iter(selected_node_ids), None)
+        if selected_node_id:
+            _load_node_to_panel(selected_node_id)
+        else:
+            _clear_panel()
+        panel_status.config(text=f"selected {len(selected_node_ids)} node(s)")
+        draw_all()
+
+    canvas.bind("<Button-1>", _on_canvas_press, add="+")
+    canvas.bind("<B1-Motion>", _on_canvas_drag, add="+")
+    canvas.bind("<ButtonRelease-1>", _on_canvas_release, add="+")
+
+    def _on_node_double_click(event=None, nid=None):
+        nid = nid or (_get_node_at(event.x, event.y) if event else selected_node_id)
+        if not nid or nid != selected_node_id or nid not in node_positions: return
         pos = node_positions[nid]
         x1, y1 = world_to_screen(pos["x1"], pos["y1"])
         x2, _  = world_to_screen(pos["x2"], pos["y2"])
@@ -756,13 +881,13 @@ def main(start_mainloop=True, autosave_dir=None):
 
         inline.bind("<Return>", lambda e: commit_panel() and canvas.delete("inline_entry"))
         inline.bind("<Escape>", _cancel)
-        inline.focus_set()
+        inline.focus_set(); inline.select_range(0, tk.END)
 
     canvas.bind("<Double-Button-1>", _on_node_double_click)
 
     # ── CONTEXT MENU ──────────────────────────────────────────────────────────────
     def _show_context_menu(event):
-        global selected_node_id
+        global selected_node_id, selected_node_ids
         if not commit_panel(): return
         nid = _get_node_at(event.x, event.y)
         wx, wy = screen_to_world(event.x, event.y)
@@ -770,6 +895,8 @@ def main(start_mainloop=True, autosave_dir=None):
                     activebackground=C["blood"], activeforeground=C["panel"],
                     relief=tk.FLAT, borderwidth=1)
         if nid:
+            if nid not in selected_node_ids:
+                selected_node_ids = {nid}
             selected_node_id = nid; _load_node_to_panel(nid); draw_all()
             m.add_command(label=f"  [{nid}]", state=tk.DISABLED, font=MONO_SM)
             m.add_separator()
@@ -791,14 +918,16 @@ def main(start_mainloop=True, autosave_dir=None):
     canvas.bind("<Button-3>", _show_context_menu)
 
     def _duplicate_node(nid):
+        global selected_node_id, selected_node_ids
         if not commit_panel() or nid not in tree.nodes: return
         src = tree.nodes[nid]
-        new_id = nid + "_copy"
-        while new_id in tree.nodes: new_id += "_copy"
+        new_id = unique_node_id(tree, nid)
         push_history()
-        tree.nodes[new_id] = DialogueNode(new_id, src.speaker, src.text, [Choice(c.text, c.next_node_id) for c in src.choices], src.is_ending)
+        tree.nodes[new_id] = DialogueNode(new_id, src.speaker, src.text, [Choice(c.text, c.next_node_id, c.condition, list(c.effects)) for c in src.choices], src.is_ending)
         pos = node_positions[nid]
         node_positions[new_id] = {k: v+40 for k, v in pos.items()}
+        selected_node_ids = {new_id}; selected_node_id = new_id
+        _load_node_to_panel(new_id)
         panel_status.config(text=f"duplicated → {new_id}"); draw_all()
 
     def _set_as_start(nid):
@@ -807,11 +936,16 @@ def main(start_mainloop=True, autosave_dir=None):
         panel_status.config(text=f"start node → {nid} ✓"); draw_all()
 
     def _add_node_at(wx, wy):
+        global selected_node_id, selected_node_ids
+        if not commit_panel(): return None
         new_id = _gen_id(); push_history()
         tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
         node_positions[new_id] = {"x1": wx-NODE_W/2, "y1": wy-NODE_H/2,
                                    "x2": wx+NODE_W/2, "y2": wy+NODE_H/2}
+        selected_node_ids = {new_id}; selected_node_id = new_id
+        _load_node_to_panel(new_id)
         panel_status.config(text=f"created: {new_id}"); draw_all()
+        return new_id
 
     # ── CHOICES PANEL ─────────────────────────────────────────────────────────────
     def _update_choice_count(): ch_count_lbl.config(text=str(len(choice_rows)))
@@ -820,29 +954,73 @@ def main(start_mainloop=True, autosave_dir=None):
         for r in choice_rows: r["frame"].destroy()
         choice_rows.clear(); _update_choice_count()
 
-    def _build_choice_row(idx, choice_text="", next_id=""):
+    def _build_choice_row(idx, choice_text="", next_id="", condition="", effects=""):
         frame = tk.Frame(choices_frame, bg=C["array"]); frame.pack(fill=tk.X)
         tk.Label(frame, text=str(idx), bg=C["choice_idx"], fg=C["blood"],
                  font=MONO_SM, width=3).pack(side=tk.LEFT, fill=tk.Y)
         body = tk.Frame(frame, bg=C["array"]); body.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6, pady=4)
 
         text_var, next_var = tk.StringVar(value=choice_text), tk.StringVar(value=next_id)
+        cond_var = tk.StringVar(value=condition)
+        fx_var = tk.StringVar(value=effects)
         _entry(body, textvariable=text_var, fg=C["text_italic"]).pack(fill=tk.X, pady=(0,3))
 
         n_row = tk.Frame(body, bg=C["array"]); n_row.pack(fill=tk.X)
         tk.Label(n_row, text="→", bg=C["array"], fg=C["blood"], font=MONO_SM).pack(side=tk.LEFT)
-        _entry(n_row, textvariable=next_var, fg=C["text_mono"]).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4,0))
+        target_box = ttk.Combobox(n_row, textvariable=next_var, font=MONO,
+                                  values=sorted(tree.nodes))
+        target_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+
+        def _filter_targets(*_):
+            query = next_var.get().strip().lower()
+            matches = [nid for nid in sorted(tree.nodes) if query in nid.lower()]
+            target_box.configure(values=matches or sorted(tree.nodes))
+            schedule_title()
+        next_var.trace_add("write", _filter_targets)
+        create_btn = tk.Label(n_row, text="+ node", bg=C["blood_faint"], fg=C["blood"],
+                              font=MONO_SM, padx=5, cursor="hand2", relief=tk.FLAT,
+                              highlightthickness=1, highlightbackground=C["border_mid"])
+        create_btn.pack(side=tk.RIGHT, padx=(4, 0))
+        create_btn.bind("<Button-1>", lambda e, var=next_var: create_and_link(var))
+
+        for label, var in (("if", cond_var), ("do", fx_var)):
+            logic_row = tk.Frame(body, bg=C["array"]); logic_row.pack(fill=tk.X, pady=(3, 0))
+            tk.Label(logic_row, text=label, bg=C["array"], fg=C["blood"],
+                     font=MONO_SM, width=2).pack(side=tk.LEFT)
+            _entry(logic_row, textvariable=var, fg=C["text_mono"]).pack(
+                side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
+            var.trace_add("write", lambda *_: schedule_title())
 
         row_data = {}
         del_btn = tk.Label(frame, text="×", bg=C["array"], fg=C["blood"], font=("Consolas",11), cursor="hand2", padx=6)
         del_btn.pack(side=tk.RIGHT, fill=tk.Y)
         del_btn.bind("<Button-1>", lambda e: (frame.destroy(), choice_rows.remove(row_data),
                                               _update_choice_count(), schedule_title()))
-        for var in (text_var, next_var):
-            var.trace_add("write", lambda *_: schedule_title())
+        text_var.trace_add("write", lambda *_: schedule_title())
         _sep(choices_frame)
-        row_data.update(frame=frame, text_var=text_var, next_var=next_var)
+        row_data.update(frame=frame, text_var=text_var, next_var=next_var,
+                        cond_var=cond_var, fx_var=fx_var,
+                        target_box=target_box, create_btn=create_btn)
         choice_rows.append(row_data); _update_choice_count()
+
+    def create_and_link(next_var):
+        """Create a node beside the selected one and point this choice at it."""
+        if not selected_node_id:
+            panel_status.config(text="select a node first"); return None
+        push_history()
+        new_id = _gen_id()
+        tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
+        base = node_positions.get(selected_node_id, {"x1": 0, "y1": 0})
+        x1, y1 = base["x1"], base["y1"] + NODE_H + 70
+        while any(pos["x1"] == x1 and pos["y1"] == y1
+                   for pos in node_positions.values()):
+            x1 += NODE_W + 40
+        node_positions[new_id] = {"x1": x1, "y1": y1,
+                                   "x2": x1 + NODE_W, "y2": y1 + NODE_H}
+        next_var.set(new_id)
+        panel_status.config(text=f"created and linked: {new_id}")
+        draw_all(); schedule_title()
+        return new_id
 
     def _add_choice_row():
         if selected_node_id:
@@ -864,7 +1042,8 @@ def main(start_mainloop=True, autosave_dir=None):
         text_entry.delete("1.0", tk.END); text_entry.insert("1.0", state.text)
         ending_var.set(state.is_ending)
         _clear_choice_rows()
-        for i, (text, target) in enumerate(state.rows): _build_choice_row(i, text, target)
+        for i, (text, target, cond, fx) in enumerate(state.rows):
+            _build_choice_row(i, text, target, cond, fx)
 
     def _clear_panel():
         global panel_baseline
@@ -882,7 +1061,8 @@ def main(start_mainloop=True, autosave_dir=None):
         node = tree.nodes[nid]
         _set_panel_enabled(True)
         _fill_panel(PanelState(nid, node.speaker, node.text,
-                               tuple((c.text, c.next_node_id) for c in node.choices),
+                               tuple((c.text, c.next_node_id, c.condition, "; ".join(c.effects))
+                                     for c in node.choices),
                                node.is_ending))
         panel_baseline = panel_state()
         type_var.set("START NODE" if nid == tree.start_node_id else "dialogue fragment")
@@ -896,11 +1076,19 @@ def main(start_mainloop=True, autosave_dir=None):
     text_entry.bind("<KeyRelease>", lambda e: schedule_title())
     text_entry.bind("<<Paste>>", lambda e: schedule_title())
     speaker_var.trace_add("write", lambda *_: schedule_title())
-    node_id_var.trace_add("write", lambda *_: schedule_title())
+    def _validate_id_input(*_):
+        value = node_id_var.get().strip()
+        if selected_node_id and value != selected_node_id and not valid_node_id(value):
+            id_entry.configure(highlightbackground=C["blood_pale"], bg=C["blood_faint"])
+            panel_status.config(text=f"invalid ID format. {NODE_ID_HINT}")
+        else:
+            id_entry.configure(highlightbackground=C["border_mid"], bg=C["row"])
+        schedule_title()
+    node_id_var.trace_add("write", _validate_id_input)
 
     # ── RENAME / ACTIONS ──────────────────────────────────────────────────────────
     def rename_node_id(old_id, new_id):
-        global selected_node_id
+        global selected_node_id, selected_node_ids
         if not new_id or new_id == old_id or not commit_panel(): return old_id
         if new_id in tree.nodes:
             panel_status.config(text=f"ID '{new_id}' exists!")
@@ -910,6 +1098,7 @@ def main(start_mainloop=True, autosave_dir=None):
         push_history()
         rename_node(tree, old_id, new_id)
         node_positions[new_id] = node_positions.pop(old_id, {})
+        selected_node_ids.discard(old_id); selected_node_ids.add(new_id)
         if selected_node_id == old_id:
             selected_node_id = new_id
             _load_node_to_panel(new_id)
@@ -923,11 +1112,16 @@ def main(start_mainloop=True, autosave_dir=None):
         return nid
 
     def add_node():
+        global selected_node_id, selected_node_ids
+        if not commit_panel(): return None
         push_history(); new_id = _gen_id()
         tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
         cx, cy = screen_to_world((canvas.winfo_width() or CANVAS_W)/2, (canvas.winfo_height() or CANVAS_H)/2)
         node_positions[new_id] = {"x1": cx-NODE_W/2, "y1": cy-NODE_H/2, "x2": cx+NODE_W/2, "y2": cy+NODE_H/2}
+        selected_node_ids = {new_id}; selected_node_id = new_id
+        _load_node_to_panel(new_id)
         panel_status.config(text=f"created: {new_id}"); draw_all()
+        return new_id
 
     def save_node():
         if not selected_node_id:
@@ -937,18 +1131,86 @@ def main(start_mainloop=True, autosave_dir=None):
             return True
         return False
 
-    def delete_node():
-        global selected_node_id
-        if not selected_node_id: panel_status.config(text="no node selected"); return
-        if selected_node_id == tree.start_node_id: panel_status.config(text="cannot delete start node"); return
-        if not commit_panel(): return
+    def delete_selected(confirm=False):
+        """Delete the selection. The start node is always kept."""
+        global selected_node_id, selected_node_ids
+        ids = {nid for nid in selected_node_ids if nid in tree.nodes}
+        if selected_node_id in tree.nodes:
+            ids.add(selected_node_id)
+        if not ids:
+            panel_status.config(text="no node selected"); return False
+        removable = ids - {tree.start_node_id}
+        if not removable:
+            panel_status.config(text="cannot delete start node"); return False
+        if not commit_panel(): return False
+        if confirm or len(removable) > 1:
+            kept = " The start node will be kept." if tree.start_node_id in ids else ""
+            if not messagebox.askyesno(
+                    "Delete nodes",
+                    f"Delete {len(removable)} node(s)?{kept}", parent=window):
+                return False
         push_history()
-        del tree.nodes[selected_node_id]
-        node_positions.pop(selected_node_id, None)
-        for n in tree.nodes.values():
-            n.choices = [c for c in n.choices if c.next_node_id != selected_node_id]
-        selected_node_id = None; _clear_panel()
-        panel_status.config(text="deleted ✓"); draw_all()
+        for nid in removable:
+            tree.nodes.pop(nid, None)
+            node_positions.pop(nid, None)
+            _error_nodes.discard(nid)
+        for node in tree.nodes.values():
+            node.choices = [c for c in node.choices
+                            if c.next_node_id not in removable]
+        selected_node_ids = ids & set(tree.nodes)
+        selected_node_id = next(iter(selected_node_ids), None)
+        if selected_node_id:
+            _load_node_to_panel(selected_node_id)
+        else:
+            _clear_panel()
+        panel_status.config(text=f"deleted {len(removable)} node(s) ✓")
+        draw_all(); refresh_highlights()
+        return True
+
+    def delete_node():
+        return delete_selected(confirm=False)
+
+    def copy_selection():
+        global _clipboard, _paste_count
+        if not commit_panel(): return False
+        ids = set(selected_node_ids)
+        if selected_node_id:
+            ids.add(selected_node_id)
+        if not ids:
+            panel_status.config(text="no node selected"); return False
+        _clipboard = copy_subgraph(tree, node_positions, ids)
+        _paste_count = 0
+        panel_status.config(text=f"copied {len(ids)} node(s)")
+        return True
+
+    def paste_selection():
+        global selected_node_id, selected_node_ids, _paste_count
+        if not _clipboard or not commit_panel():
+            panel_status.config(text="nothing to paste"); return False
+        push_history()
+        _paste_count += 1
+        mapping = paste_subgraph(tree, node_positions, _clipboard,
+                                 offset=40 * _paste_count)
+        selected_node_ids = set(mapping.values())
+        selected_node_id = next(iter(selected_node_ids), None)
+        if selected_node_id:
+            _load_node_to_panel(selected_node_id)
+        panel_status.config(text=f"pasted {len(mapping)} node(s)")
+        draw_all(); refresh_highlights()
+        return mapping
+
+    def move_selected(dx, dy):
+        ids = {nid for nid in selected_node_ids if nid in node_positions}
+        if selected_node_id in node_positions:
+            ids.add(selected_node_id)
+        if not ids or not commit_panel(): return False
+        push_history()
+        for nid in ids:
+            pos = node_positions[nid]
+            node_positions[nid] = {"x1": pos["x1"] + dx, "y1": pos["y1"] + dy,
+                                    "x2": pos["x2"] + dx, "y2": pos["y2"] + dy}
+        draw_all()
+        return True
 
     def _write_to(path):
         try:
@@ -983,7 +1245,7 @@ def main(start_mainloop=True, autosave_dir=None):
         return "break"
 
     def open_json():
-        global tree, selected_node_id, _highlights_suppressed
+        global tree, selected_node_id, selected_node_ids, _highlights_suppressed
         path = filedialog.askopenfilename(filetypes=[("JSON files","*.json"),("All","*")])
         if not path: return False
         try:
@@ -994,7 +1256,7 @@ def main(start_mainloop=True, autosave_dir=None):
             panel_status.config(text=f"open failed: {exc}")
             messagebox.showerror("Cannot open file", str(exc), parent=window); return False
         if not confirm_discard(): return False
-        tree = loaded; selected_node_id = None
+        tree = loaded; selected_node_id = None; selected_node_ids = set()
         # Undo must not bring another document's content into this file.
         _undo_stack.clear(); _redo_stack.clear()
         _highlights_suppressed = False
@@ -1002,11 +1264,13 @@ def main(start_mainloop=True, autosave_dir=None):
         doc.mark_saved(_snapshot(), os.path.abspath(path))
         autosave_now()
         draw_all(); refresh_highlights()
-        panel_status.config(text=f"opened ← {os.path.basename(path)} ✓")
+        note = " (old format: saving upgrades it to schema v2)" \
+            if loaded.loaded_version < 2 else " ✓"
+        panel_status.config(text=f"opened ← {os.path.basename(path)}{note}")
         return True
 
     def new_dialogue():
-        global tree, selected_node_id, _highlights_suppressed
+        global tree, selected_node_id, selected_node_ids, _highlights_suppressed
         if not confirm_discard(): return False
         tree = DialogueTree(title="Untitled")
         tree.add_node(DialogueNode("node_start", "Speaker", "Dialogue text",
@@ -1014,7 +1278,7 @@ def main(start_mainloop=True, autosave_dir=None):
         tree.set_start("node_start")
         _undo_stack.clear(); _redo_stack.clear()
         _highlights_suppressed = False
-        selected_node_id = "node_start"
+        selected_node_id = "node_start"; selected_node_ids = {"node_start"}
         init_positions(); _load_node_to_panel("node_start")
         doc.mark_saved(_snapshot(), None)  # clean, but no file yet
         autosave_now()
@@ -1023,15 +1287,238 @@ def main(start_mainloop=True, autosave_dir=None):
         return True
 
     def jump_to_node(nid):
-        global selected_node_id
+        global selected_node_id, selected_node_ids
         if nid not in node_positions or not commit_panel(): return False
         pos = node_positions[nid]
         cx, cy = (pos["x1"]+pos["x2"])/2, (pos["y1"]+pos["y2"])/2
         cw, ch = canvas.winfo_width() or CANVAS_W, canvas.winfo_height() or CANVAS_H
         cam["offset_x"] = cw/2 - cx*cam["scale"]
         cam["offset_y"] = ch/2 - cy*cam["scale"]
-        selected_node_id = nid; _load_node_to_panel(nid); draw_all()
+        selected_node_id = nid; selected_node_ids = {nid}; _load_node_to_panel(nid); draw_all()
         return True
+
+
+    # ── VARIABLES / EXPORT ────────────────────────────────────────────────────
+    def apply_variables_text(text):
+        """Replace declared variables from dialog text. True when applied."""
+        if not commit_panel(): return False
+        try:
+            variables = parse_variable_declarations(text)
+        except LogicError as exc:
+            messagebox.showerror("Variables not applied", str(exc), parent=window)
+            return False
+        if variables == tree.variables:
+            return True
+        push_history()
+        tree.variables = variables
+        panel_status.config(text=f"variables: {len(variables)} declared")
+        draw_all(); refresh_highlights(); schedule_title()
+        return True
+
+    def open_variables():
+        if not commit_panel(): return None
+        win = tk.Toplevel(window); win.title("Variables")
+        win.geometry("420x360"); win.configure(bg=C["panel"])
+        tk.Label(win, text="One per line:  name = true / 0 / \"text\"",
+                 bg=C["panel"], fg=C["text_dim"], font=MONO_SM,
+                 anchor="w").pack(fill=tk.X, padx=14, pady=(12, 4))
+        box = tk.Text(win, bg=C["row"], fg=C["text"], font=MONO, relief=tk.FLAT,
+                      highlightthickness=1, highlightbackground=C["border_mid"])
+        box.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+        box.insert("1.0", format_variables(tree.variables))
+        row = tk.Frame(win, bg=C["panel"]); row.pack(fill=tk.X, padx=14, pady=12)
+        tk.Button(row, text="apply", bg=C["blood_faint"], fg=C["blood"],
+                  relief=tk.FLAT, font=MONO_SM,
+                  command=lambda: apply_variables_text(box.get("1.0", "end-1c"))
+                  and win.destroy()).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        tk.Button(row, text="cancel", bg=C["section"], fg=C["blood"],
+                  relief=tk.FLAT, font=MONO_SM, command=win.destroy
+                  ).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        win.bind("<Escape>", lambda e: win.destroy())
+        return win
+
+    def export_to(fmt, path):
+        """Export the committed tree to ``path``. True when written."""
+        if not commit_panel(): return False
+        try:
+            result = export_tree(tree, fmt)
+        except ExportError as exc:
+            messagebox.showerror("Cannot export", str(exc), parent=window)
+            return False
+        if doc.path and os.path.abspath(path) == os.path.abspath(doc.path):
+            messagebox.showerror(
+                "Cannot export",
+                "That is the dialogue file itself; choose another file.",
+                parent=window)
+            return False
+        try:
+            write_export_text(path, result.text)
+        except OSError as exc:
+            messagebox.showerror("Cannot export", str(exc), parent=window)
+            return False
+        note = f"exported {fmt}: {path}"
+        if result.warnings:
+            note += f" ({len(result.warnings)} warning(s))"
+            messagebox.showwarning("Export warnings",
+                                   "\n".join(result.warnings), parent=window)
+        panel_status.config(text=note)
+        return True
+
+    def open_export():
+        if not commit_panel(): return None
+        win = tk.Toplevel(window); win.title("Export")
+        win.geometry("340x240"); win.configure(bg=C["panel"])
+        tk.Label(win, text="Format", bg=C["panel"], fg=C["text_dim"],
+                 font=MONO_SM, anchor="w").pack(fill=tk.X, padx=14, pady=(12, 4))
+        fmt_var = tk.StringVar(value="yarn")
+        for fmt, label in [("yarn", "Yarn Spinner (.yarn)"),
+                           ("ink", "Ink (.ink)"),
+                           ("qa", "Dialogue QA Evaluator (.json)"),
+                           ("localisation", "Localisation Tool (.json)")]:
+            tk.Radiobutton(win, text=label, value=fmt, variable=fmt_var,
+                           bg=C["panel"], fg=C["text"], font=MONO_SM,
+                           activebackground=C["panel"], anchor="w"
+                           ).pack(fill=tk.X, padx=14)
+        extensions = {"yarn": ".yarn", "ink": ".ink",
+                      "qa": ".json", "localisation": ".json"}
+
+        def _save():
+            fmt = fmt_var.get()
+            path = filedialog.asksaveasfilename(
+                parent=win, defaultextension=extensions[fmt],
+                filetypes=[(fmt, "*" + extensions[fmt]), ("All files", "*.*")])
+            if path and export_to(fmt, path):
+                win.destroy()
+
+        row = tk.Frame(win, bg=C["panel"]); row.pack(fill=tk.X, padx=14, pady=12)
+        tk.Button(row, text="export…", bg=C["blood_faint"], fg=C["blood"],
+                  relief=tk.FLAT, font=MONO_SM, command=_save
+                  ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+        tk.Button(row, text="cancel", bg=C["section"], fg=C["blood"],
+                  relief=tk.FLAT, font=MONO_SM, command=win.destroy
+                  ).pack(side=tk.LEFT, expand=True, fill=tk.X)
+        win.bind("<Escape>", lambda e: win.destroy())
+        return win
+
+    # ── PLAYTEST ──────────────────────────────────────────────────────────────────
+    def _refresh_playtest():
+        if _playtest is None or not _playtest_widgets:
+            return
+        node = _playtest.current
+        _playtest_widgets["speaker"].config(
+            text=node.speaker if node else "Playtest")
+        _playtest_widgets["text"].config(
+            text=node.text if node else "No current node.")
+        _playtest_widgets["error"].config(text=_playtest.error or "")
+        stats = _playtest.stats
+        state_text = " · ".join(f"{k}={v!r}" for k, v in _playtest.state.items())
+        _playtest_widgets["stats"].config(
+            text=(f"visited {stats['visited']}/{stats['total']} · "
+                  f"endings {stats['endings']} · steps {stats['steps']}"
+                  + (f"\n{state_text}" if state_text else "")))
+        history = _playtest_widgets["history"]
+        history.delete(0, tk.END)
+        for nid in _playtest.history:
+            history.insert(tk.END, nid)
+        if _playtest.history:
+            history.see(tk.END)
+        choices = _playtest_widgets["choices"]
+        for child in choices.winfo_children():
+            child.destroy()
+        if node and not _playtest.at_ending:
+            for index, choice, available, reason in _playtest.choice_status():
+                label = choice.text or f"Choice {index + 1}"
+                if not available:
+                    label += f"  ({reason})"
+                tk.Button(choices, text=label,
+                          bg=C["blood_faint"] if available else C["section"],
+                          fg=C["blood"] if available else C["text_muted"],
+                          relief=tk.FLAT, font=MONO, anchor="w",
+                          state=tk.NORMAL if available else tk.DISABLED,
+                          command=lambda i=index: playtest_choose(i)
+                          ).pack(fill=tk.X, pady=(0, 4))
+        elif node:
+            tk.Label(choices, text="— ending —", bg=C["panel"], fg=C["blood"],
+                     font=MONO).pack(pady=4)
+        if _playtest.stuck:
+            tk.Label(choices, text="— stuck: every choice is locked —",
+                     bg=C["panel"], fg=C["blood"], font=MONO).pack(pady=4)
+        draw_all()
+
+    def playtest_choose(index):
+        if _playtest is None: return False
+        result = _playtest.choose(index)
+        _refresh_playtest()
+        return result
+
+    def playtest_back():
+        if _playtest is None: return False
+        result = _playtest.back()
+        _refresh_playtest()
+        return result
+
+    def playtest_restart():
+        if _playtest is None: return False
+        result = _playtest.restart()
+        _refresh_playtest()
+        return result
+
+    def playtest_state():
+        if _playtest is None: return None
+        return {"current": _playtest.current_id,
+                "history": list(_playtest.history),
+                "visited": set(_playtest.visited),
+                "endings": set(_playtest.endings),
+                "error": _playtest.error, "stats": _playtest.stats,
+                "state": dict(_playtest.state),
+                "at_ending": _playtest.at_ending, "stuck": _playtest.stuck}
+
+    def open_playtest():
+        global _playtest, _playtest_win, _playtest_widgets
+        if not commit_panel(): return None
+        if _playtest_win is not None and tk.Toplevel.winfo_exists(_playtest_win):
+            _playtest_win.lift(); _playtest_win.focus_force()
+            return _playtest
+        _playtest = PlaytestSession(tree)
+        win = tk.Toplevel(window); _playtest_win = win
+        win.title("Playtest"); win.geometry("460x560"); win.configure(bg=C["panel"])
+        speaker = tk.Label(win, text="", bg=C["panel"], fg=C["blood"],
+                           font=("Georgia", 13, "bold"), anchor="w")
+        speaker.pack(fill=tk.X, padx=14, pady=(14, 2))
+        text = tk.Label(win, text="", bg=C["panel"], fg=C["text"],
+                        font=SERIF, anchor="w", justify=tk.LEFT, wraplength=420)
+        text.pack(fill=tk.X, padx=14, pady=(0, 8))
+        error = tk.Label(win, text="", bg=C["panel"], fg=C["blood_pale"],
+                         font=MONO_SM, anchor="w", justify=tk.LEFT, wraplength=420)
+        error.pack(fill=tk.X, padx=14)
+        choices = tk.Frame(win, bg=C["panel"])
+        choices.pack(fill=tk.X, padx=14, pady=8)
+        tk.Label(win, text="History", bg=C["panel"], fg=C["text_dim"],
+                 font=MONO_SM, anchor="w").pack(fill=tk.X, padx=14)
+        history = tk.Listbox(win, height=7, bg=C["row"], fg=C["text"],
+                             relief=tk.FLAT, font=MONO_SM, activestyle="none")
+        history.pack(fill=tk.BOTH, expand=True, padx=14, pady=(2, 8))
+        stats = tk.Label(win, text="", bg=C["panel"], fg=C["text_dim"], font=MONO_SM)
+        stats.pack(padx=14, pady=(0, 8))
+        row = tk.Frame(win, bg=C["panel"]); row.pack(fill=tk.X, padx=14, pady=(0, 14))
+        for label, command in [("← back", playtest_back),
+                               ("↻ restart", playtest_restart),
+                               ("close", win.destroy)]:
+            tk.Button(row, text=label, bg=C["section"], fg=C["blood"],
+                      relief=tk.FLAT, font=MONO_SM, command=command
+                      ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 4))
+
+        def _closed(_event=None):
+            global _playtest, _playtest_win, _playtest_widgets
+            if _event is None or _event.widget is win:
+                _playtest = None; _playtest_win = None; _playtest_widgets = {}
+                draw_all()
+        win.bind("<Destroy>", _closed)
+        win.bind("<Escape>", lambda e: win.destroy())
+        _playtest_widgets = {"speaker": speaker, "text": text, "error": error,
+                             "choices": choices, "history": history, "stats": stats}
+        _refresh_playtest()
+        return _playtest
 
     # ── VALIDATE ──────────────────────────────────────────────────────────────────
     def run_validation():
@@ -1153,6 +1640,30 @@ def main(start_mainloop=True, autosave_dir=None):
     window.bind("<Control-S>", lambda e: (save_json(), "break")[1])
     window.bind("<Control-o>", lambda e: (open_json(), "break")[1])
     window.bind("<Control-O>", lambda e: (open_json(), "break")[1])
+    def _typing():
+        focus = window.focus_get()
+        return focus is not None and focus.winfo_class() in (
+            "Entry", "Text", "TCombobox", "Listbox")
+
+    def _key(action):
+        def handler(_event=None):
+            if _typing():
+                return None
+            action()
+            return "break"
+        return handler
+
+    window.bind("<Delete>", _key(lambda: delete_selected(confirm=True)))
+    window.bind("<F2>", _key(lambda: _on_node_double_click()))
+    window.bind("<Home>", _key(fit_to_view))
+    window.bind("<Left>", _key(lambda: move_selected(-10, 0)))
+    window.bind("<Right>", _key(lambda: move_selected(10, 0)))
+    window.bind("<Up>", _key(lambda: move_selected(0, -10)))
+    window.bind("<Down>", _key(lambda: move_selected(0, 10)))
+    window.bind("<Control-c>", _key(copy_selection))
+    window.bind("<Control-C>", _key(copy_selection))
+    window.bind("<Control-v>", _key(paste_selection))
+    window.bind("<Control-V>", _key(paste_selection))
     window.bind("<Control-n>", lambda e: (new_dialogue(), "break")[1])
     window.bind("<Control-N>", lambda e: (new_dialogue(), "break")[1])
     window.protocol("WM_DELETE_WINDOW", request_close)
@@ -1170,11 +1681,17 @@ def main(start_mainloop=True, autosave_dir=None):
     if start_mainloop:
         window.after(200, offer_recovery)
     def _set_selected(nid):
-        global selected_node_id
+        global selected_node_id, selected_node_ids
         if not commit_panel(): return
         selected_node_id = nid
+        selected_node_ids = {nid} if nid in tree.nodes else set()
         if nid in tree.nodes:
             _load_node_to_panel(nid)
+        draw_all()
+
+    def _set_selected_ids(ids):
+        if not commit_panel(): return
+        set_selection(ids)
         draw_all()
     _ui_actions = {"add_node": add_node, "delete_node": delete_node, "undo": undo,
                     "redo": redo, "save_node": save_node,
@@ -1189,7 +1706,24 @@ def main(start_mainloop=True, autosave_dir=None):
                     "commit_panel": commit_panel, "is_dirty": is_dirty,
                     "quick_save": quick_save, "request_close": request_close,
                     "autosave_now": autosave_now, "offer_recovery": offer_recovery,
-                    "confirm_discard": confirm_discard}
+                    "confirm_discard": confirm_discard,
+                    "get_selected": get_selected,
+                    "set_selected_ids": _set_selected_ids,
+                    "delete_selected": delete_selected,
+                    "copy_selection": copy_selection,
+                    "paste_selection": paste_selection,
+                    "move_selected": move_selected,
+                    "fit_to_view": fit_to_view,
+                    "create_and_link": create_and_link,
+                    "open_playtest": open_playtest,
+                    "open_variables": open_variables,
+                    "apply_variables_text": apply_variables_text,
+                    "open_export": open_export,
+                    "export_to": export_to,
+                    "playtest_choose": playtest_choose,
+                    "playtest_back": playtest_back,
+                    "playtest_restart": playtest_restart,
+                    "playtest_state": playtest_state}
     if start_mainloop:
         window.mainloop()
     return window
