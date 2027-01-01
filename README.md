@@ -10,6 +10,7 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 
 ### Graph editor
 
+- Dark professional editor theme: charcoal canvas and panels, burgundy accent, and a top toolbar (open, save, validate, playtest, auto layout, fit view)
 - Node-based dialogue representation on a 2D canvas, with directed edges and choice labels drawn between nodes
 - Drag-and-drop node positioning, mouse-wheel zoom (2% to 300%), and panning with the middle mouse button or Ctrl + left mouse button
 - Node creation (button or right-click menu), duplication, deletion, and renaming, including inline rename on double-click
