@@ -39,7 +39,16 @@ from core.editing import (  # noqa: E402
     valid_node_id,
 )
 from core.layout import compute_layout as _core_compute_layout  # noqa: E402
-from core.layout import compute_positions  # noqa: E402
+from core.layout import compute_positions, free_spot, separate_group  # noqa: E402
+from core.viewport import (  # noqa: E402
+    GridIndex,
+    contains,
+    detail_level,
+    edge_visible,
+    grid_step,
+    view_rect,
+    visible_nodes,
+)
 from core.session import (  # noqa: E402
     Autosave,
     DocumentState,
@@ -83,7 +92,8 @@ SPEAKER_TABS = {"Geralt": C["blood"], "Villager": C["blood_dim"],
 CANVAS_W, CANVAS_H   = 1060, 760
 NODE_W,   NODE_H     = 200, 108
 LEVEL_GAP            = 190
-ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.15, 3.0, 1.12
+ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 0.02, 3.0, 1.12
+MOVE_ITEMS_LIMIT = 200  # dragging more nodes than this redraws instead
 DATA_FILE = _path("data/demo_dialogue.json")
 APP_TITLE = "DTV - Dialogue Tree Visualizer"
 AUTOSAVE_MS = 15_000
@@ -323,7 +333,7 @@ def main(start_mainloop=True, autosave_dir=None):
         [("validate",     lambda: open_validate()),   ("undo (^Z)",    lambda: undo())],
         [("▶ playtest",   lambda: open_playtest()),   ("fit view",     lambda: fit_to_view())],
         [("variables",    lambda: open_variables()),  ("export…",      lambda: open_export())],
-        [("delete node",  lambda: delete_node()),],
+        [("auto layout",  lambda: auto_layout()),    ("delete node",  lambda: delete_node())],
     ]:
         r = tk.Frame(act_frame, bg=C["panel"]); r.pack(fill=tk.X, pady=(0,3))
         for text, cmd in row_items:
@@ -591,118 +601,195 @@ def main(start_mainloop=True, autosave_dir=None):
 
     def init_positions():
         node_positions.clear()
-        cw = canvas.winfo_width() or CANVAS_W
+        cw = _canvas_size()[0]
         node_positions.update(compute_positions(tree, cw, NODE_W, NODE_H, LEVEL_GAP))
 
     # ── DRAW ──────────────────────────────────────────────────────────────────────
-    def draw_all():
-        canvas.delete("all")
-        # grid
-        gw = 32 * cam["scale"]
-        cw, ch = canvas.winfo_width() or CANVAS_W, canvas.winfo_height() or CANVAS_H
-        ox, oy = cam["offset_x"] % gw, cam["offset_y"] % gw
-        x = ox
+    # Only items near the viewport exist on the canvas. Everything except the
+    # grid is tagged "world", so panning moves items instead of rebuilding them.
+    scene = {"rect": None, "offset": (0.0, 0.0), "index": {},
+             "grid": None, "edges": None, "incident": None}
+
+    def _invalidate_scene_index():
+        # Positions or topology may have changed; camera-only redraws
+        # rebuild the caches lazily and then reuse them.
+        scene["grid"] = scene["edges"] = scene["incident"] = None
+
+    def _ensure_grid():
+        if scene["grid"] is None:
+            scene["grid"] = GridIndex(node_positions)
+        return scene["grid"]
+
+    def _ensure_topology():
+        if scene["edges"] is None:
+            edges, incident = [], {}
+            for nid, node in tree.nodes.items():
+                for number, choice in enumerate(node.choices):
+                    target = choice.next_node_id
+                    edges.append((nid, number, target))
+                    incident.setdefault(nid, []).append((nid, number, target))
+                    if target != nid:
+                        incident.setdefault(target, []).append((nid, number, target))
+            scene["edges"], scene["incident"] = edges, incident
+        return scene["edges"], scene["incident"]
+
+    def _canvas_size():
+        # before the window is mapped Tk reports a size of 1
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        return (w if w > 1 else CANVAS_W), (h if h > 1 else CANVAS_H)
+
+    def _view(margin=0.0):
+        cw, ch = _canvas_size()
+        return view_rect(cw, ch, cam["offset_x"], cam["offset_y"], cam["scale"], margin)
+
+    def _index(nid):
+        # canvas tags use numbers: node IDs may contain characters Tk treats as operators
+        return scene["index"].setdefault(nid, len(scene["index"]))
+
+    def _draw_grid():
+        canvas.delete("grid")
+        cw, ch = _canvas_size()
+        gw = grid_step(cam["scale"])
+        x = cam["offset_x"] % gw
         while x < cw: canvas.create_line(x, 0, x, ch, fill=C["grid"], tags=("grid",)); x += gw
-        y = oy
+        y = cam["offset_y"] % gw
         while y < ch: canvas.create_line(0, y, cw, y, fill=C["grid"], tags=("grid",)); y += gw
-        _draw_edges(); _draw_nodes()
+        canvas.tag_lower("grid")
+
+    def redraw(use_index=True):
+        """Rebuild the visible part of the canvas (the document did not change).
+
+        Camera moves reuse a grid index over node boxes and a cached edge
+        list, so culling cost tracks the viewport. After an edit
+        ``draw_all`` invalidates the caches and redraws with plain scans
+        once, rather than rebuilding an index it may not need again.
+        """
+        canvas.delete("all")
+        scene["index"].clear()
+        scene["rect"] = rect = _view(margin=0.5)
+        scene["offset"] = (cam["offset_x"], cam["offset_y"])
+        _draw_grid()
+        if use_index:
+            edges, _ = _ensure_topology()
+            for nid, number, target_id in edges:
+                source = node_positions.get(nid)
+                target = node_positions.get(target_id)
+                if source and target and edge_visible(source, target, rect):
+                    _draw_edge(nid, number)
+            for nid in _ensure_grid().query(rect, margin=10):
+                _draw_node(nid)
+            return
+        for nid, node in tree.nodes.items():
+            source = node_positions.get(nid)
+            if not source: continue
+            for number, choice in enumerate(node.choices):
+                target = node_positions.get(choice.next_node_id)
+                if target and edge_visible(source, target, rect):
+                    _draw_edge(nid, number)
+        for nid in visible_nodes(node_positions, rect):
+            _draw_node(nid)
+
+    def draw_all():
+        _invalidate_scene_index()
+        redraw(use_index=False)
         schedule_title()
 
-    def _draw_nodes():
-        sc = cam["scale"]
-        for nid, pos in node_positions.items():
-            node = tree.nodes.get(nid)
-            if not node: continue
-            x1, y1, x2, y2 = _sx(pos["x1"]), _sy(pos["y1"]), _sx(pos["x2"]), _sy(pos["y2"])
-            tag    = f"node_{nid}"
-            tab_h  = _sw(22)
-            tab_col = C["blood_dim"] if nid == tree.start_node_id else SPEAKER_TABS.get(node.speaker, C["blood"])
-            is_sel = nid in selected_node_ids or nid == selected_node_id
-            is_start = nid == tree.start_node_id
+    def _draw_node(nid):
+        node = tree.nodes.get(nid)
+        if not node: return
+        pos = node_positions[nid]
+        sc, detail = cam["scale"], detail_level(cam["scale"])
+        x1, y1, x2, y2 = _sx(pos["x1"]), _sy(pos["y1"]), _sx(pos["x2"]), _sy(pos["y2"])
+        tag = ("world", "node", f"n{_index(nid)}")
+        tab_h  = _sw(22)
+        tab_col = C["blood_dim"] if nid == tree.start_node_id else SPEAKER_TABS.get(node.speaker, C["blood"])
+        is_sel = nid in selected_node_ids or nid == selected_node_id
+        is_start = nid == tree.start_node_id
 
-            if nid in _error_nodes:
-                canvas.create_rectangle(x1-4, y1-4, x2+4, y2+4, outline="#ff4400",
-                                         width=2, dash=(3,2), tags=(tag,))
-            if is_sel:
-                canvas.create_rectangle(x1-3, y1-3, x2+3, y2+3, outline=C["blood"], width=2, tags=(tag,))
-            if _playtest is not None and nid == _playtest.current_id:
-                canvas.create_rectangle(x1-8, y1-8, x2+8, y2+8, outline=C["gold"],
-                                         width=3, tags=(tag,))
-            if is_start:
-                canvas.create_rectangle(x1-6, y1-6, x2+6, y2+6, outline=C["blood"],
-                                         width=1, dash=(4,3), tags=(tag,))
+        if nid in _error_nodes:
+            canvas.create_rectangle(x1-4, y1-4, x2+4, y2+4, outline="#ff4400",
+                                     width=2, dash=(3,2), tags=tag)
+        if is_sel:
+            canvas.create_rectangle(x1-3, y1-3, x2+3, y2+3, outline=C["blood"], width=2, tags=tag)
+        if _playtest is not None and nid == _playtest.current_id:
+            canvas.create_rectangle(x1-8, y1-8, x2+8, y2+8, outline=C["gold"], width=3, tags=tag)
+        if is_start:
+            canvas.create_rectangle(x1-6, y1-6, x2+6, y2+6, outline=C["blood"],
+                                     width=1, dash=(4,3), tags=tag)
 
-            canvas.create_rectangle(x1, y1, x2, y2, outline=C["wire"], fill=C["sky_light"],
-                                     width=max(1, int(1.5*sc)), tags=(tag,))
-            ins = max(2, _sw(2))
-            canvas.create_rectangle(x1+ins, y1+ins, x2-ins, y2-ins, outline=C["wire_dim"],
-                                     fill="", width=max(1, int(0.5*sc)), tags=(tag,))
-            canvas.create_rectangle(x1, y1, x2, y1+tab_h, outline="", fill=tab_col, tags=(tag,))
+        if detail == "box":
+            canvas.create_rectangle(x1, y1, x2, y2, outline=C["wire"], fill=tab_col, tags=tag)
+            return
+        canvas.create_rectangle(x1, y1, x2, y2, outline=C["wire"], fill=C["sky_light"],
+                                 width=max(1, int(1.5*sc)), tags=tag)
+        canvas.create_rectangle(x1, y1, x2, y1+tab_h, outline="", fill=tab_col, tags=tag)
+        fs_id, fs_spk, fs_txt = (max(a, min(b, int(c*sc))) for a, b, c in [(7,10,8),(8,14,10),(7,11,9)])
+        cx = (x1+x2)/2
+        canvas.create_text(cx, y1+tab_h*0.5, text=nid, font=("Consolas", fs_id),
+                            fill="#ffffff", tags=tag)
+        if detail == "simple":
+            return
+        ins = max(2, _sw(2))
+        canvas.create_rectangle(x1+ins, y1+tab_h, x2-ins, y2-ins, outline=C["wire_dim"],
+                                 fill="", width=max(1, int(0.5*sc)), tags=tag)
+        if is_start:
+            canvas.create_text(x2 - _sw(8), y1 + tab_h*0.5, text="START",
+                                font=("Consolas", fs_id-1), fill=C["blood_pale"],
+                                anchor="e", tags=tag)
 
-            fs_id, fs_spk, fs_txt = (max(a, min(b, int(c*sc))) for a, b, c in [(7,10,8),(8,14,10),(7,11,9)])
-            cx = (x1+x2)/2
+        sy_sep = y1 + tab_h
+        canvas.create_line(x1, sy_sep, x2, sy_sep, fill=C["wire"],
+                            width=max(1, int(0.5*sc)), tags=tag)
+        canvas.create_text(x1 + _sw(10), sy_sep + _sw(14), text=node.speaker,
+                            anchor="w", font=("Georgia", fs_spk, "bold"),
+                            fill=C["blood_dim"], tags=tag)
+        # Centre text in the body zone above the footer (footer = 20px at bottom)
+        body_top = sy_sep + _sw(18)
+        body_bot = (y2 - _sw(20)) if node.choices else y2
+        canvas.create_text(cx, (body_top + body_bot) / 2, text=node.text,
+                            width=_sw(176), anchor="center",
+                            font=("Georgia", fs_txt, "italic"), fill=C["text"], tags=tag)
 
-            canvas.create_text(cx, y1+tab_h*0.5, text=nid, font=("Consolas", fs_id),
-                                fill="#ffffff", tags=(tag,))
-            if is_start:
-                canvas.create_text(x2 - _sw(8), y1 + tab_h*0.5, text="START",
-                                    font=("Consolas", fs_id-1), fill=C["blood_pale"],
-                                    anchor="e", tags=(tag,))
+        if node.choices:
+            # Footer strip - fully inside card: separator at y2-20, text centred in remaining 20px
+            fy = y2 - _sw(20)
+            canvas.create_line(x1+_sw(4), fy, x2-_sw(4), fy, fill=C["sky_dark"], width=1, tags=tag)
+            # Build label, then hard-truncate so it never exceeds card width
+            ch_text = "  ·  ".join(c.text for c in node.choices[:2])
+            if len(node.choices) > 2: ch_text += f"  +{len(node.choices)-2}"
+            max_chars = max(8, int(_sw(NODE_W - 16) / max(1, int(7*sc))))
+            if len(ch_text) > max_chars: ch_text = ch_text[:max_chars-1] + "…"
+            canvas.create_text(cx, fy + _sw(10), text=ch_text,
+                                font=("Consolas", max(6, int(7*sc))),
+                                fill=C["gold_pale"], anchor="center",
+                                width=x2-x1-_sw(10),   # tkinter clips to this width
+                                tags=tag)
 
-            sy_sep = y1 + tab_h
-            canvas.create_line(x1, sy_sep, x2, sy_sep, fill=C["wire"],
-                                width=max(1, int(0.5*sc)), tags=(tag,))
-            canvas.create_text(x1 + _sw(10), sy_sep + _sw(14), text=node.speaker,
-                                anchor="w", font=("Georgia", fs_spk, "bold"),
-                                fill=C["blood_dim"], tags=(tag,))
-            # Centre text in the body zone above the footer (footer = 20px at bottom)
-            body_top = sy_sep + _sw(18)
-            body_bot = (y2 - _sw(20)) if node.choices else y2
-            body_cy  = (body_top + body_bot) / 2
-            canvas.create_text(cx, body_cy, text=node.text,
-                                width=_sw(176), anchor="center",
-                                font=("Georgia", fs_txt, "italic"),
-                                fill=C["text"], tags=(tag,))
+    def _draw_edge(nid, number):
+        choice = tree.nodes[nid].choices[number]
+        s, e = node_positions[nid], node_positions[choice.next_node_id]
+        sc, detail = cam["scale"], detail_level(cam["scale"])
+        sx_m, sy_b = _sx((s["x1"]+s["x2"])/2), _sy(s["y2"])
+        ex_m, ey_t = _sx((e["x1"]+e["x2"])/2), _sy(e["y1"])
+        tags = ("world", "edge", f"ef{_index(nid)}", f"et{_index(choice.next_node_id)}")
+        col = C["blood"] if nid == tree.start_node_id else C["blood_dim"]
+        if detail == "box":
+            canvas.create_line(sx_m, sy_b, ex_m, ey_t, fill=col, tags=tags)
+            return
+        my = (sy_b + ey_t) / 2
+        canvas.create_line(sx_m, sy_b, sx_m, my, ex_m, my, ex_m, ey_t,
+                            arrow=tk.LAST, fill=col, width=max(1, int(1.5*sc)),
+                            smooth=True, tags=tags)
+        if detail == "full":
+            canvas.create_text((sx_m+ex_m)/2, my, text=choice.text,
+                                width=_sw(130), fill=C["gold"],
+                                font=("Consolas", max(6, min(9, int(7*sc)))), tags=tags)
 
-            if node.choices:
-                # Footer strip - fully inside card: separator at y2-20, text centred in remaining 20px
-                fy = y2 - _sw(20)
-                canvas.create_line(x1+_sw(4), fy, x2-_sw(4), fy,
-                                    fill=C["sky_dark"], width=1, tags=(tag,))
-                # Build label, then hard-truncate so it never exceeds card width
-                ch_text = "  ·  ".join(c.text for c in node.choices[:2])
-                if len(node.choices) > 2: ch_text += f"  +{len(node.choices)-2}"
-                max_chars = max(8, int(_sw(NODE_W - 16) / max(1, int(7*sc))))
-                if len(ch_text) > max_chars: ch_text = ch_text[:max_chars-1] + "…"
-                canvas.create_text(cx, fy + _sw(10), text=ch_text,
-                                    font=("Consolas", max(6, int(7*sc))),
-                                    fill=C["gold_pale"], anchor="center",
-                                    width=x2-x1-_sw(10),   # tkinter clips to this width
-                                    tags=(tag,))
+    def _on_canvas_resize(event=None):
+        if scene["rect"] is not None and not contains(scene["rect"], _view()):
+            redraw()
 
-            for ev, fn in [("<Button-1>", _on_node_press), ("<B1-Motion>", _on_node_drag),
-                           ("<ButtonRelease-1>", _on_node_release), ("<Double-Button-1>", _on_node_double_click)]:
-                canvas.tag_bind(tag, ev, fn)
-
-    def _draw_edges():
-        sc = cam["scale"]
-        for nid, node in tree.nodes.items():
-            if nid not in node_positions: continue
-            s = node_positions[nid]
-            sx_m, sy_b = _sx((s["x1"]+s["x2"])/2), _sy(s["y2"])
-            for ch in node.choices:
-                nxt = ch.next_node_id
-                if nxt not in node_positions: continue
-                e = node_positions[nxt]
-                ex_m, ey_t = _sx((e["x1"]+e["x2"])/2), _sy(e["y1"])
-                my  = (sy_b + ey_t) / 2
-                col = C["blood"] if nid == tree.start_node_id else C["blood_dim"]
-                canvas.create_line(sx_m, sy_b, sx_m, my, ex_m, my, ex_m, ey_t,
-                                    arrow=tk.LAST, fill=col, width=max(1, int(1.5*sc)),
-                                    smooth=True, tags=("edge",))
-                canvas.create_text((sx_m+ex_m)/2, (sy_b+ey_t)/2, text=ch.text,
-                                    width=_sw(130), fill=C["gold"],
-                                    font=("Consolas", max(6, min(9, int(7*sc)))), tags=("edge",))
+    canvas.bind("<Configure>", _on_canvas_resize, add="+")
 
     # ── ZOOM / PAN ────────────────────────────────────────────────────────────────
     def _apply_zoom(factor, px, py):
@@ -715,7 +802,7 @@ def main(start_mainloop=True, autosave_dir=None):
                    offset_x=px - wx*new,
                    offset_y=py - wy*new)
         zoom_lbl.config(text=f"{int(new*100)}%")
-        draw_all()
+        redraw()
 
     def zoom_at_center(f):
         _apply_zoom(f, (canvas.winfo_width() or CANVAS_W)/2, (canvas.winfo_height() or CANVAS_H)/2)
@@ -756,9 +843,19 @@ def main(start_mainloop=True, autosave_dir=None):
         if not pan_data["active"]: return
         cam["offset_x"] = pan_data["start_ox"] + e.x - pan_data["start_x"]
         cam["offset_y"] = pan_data["start_oy"] + e.y - pan_data["start_y"]
-        draw_all()
+        _scroll()
 
     def _on_pan_end(e): pan_data["active"] = False; canvas.config(cursor="")
+
+    def _scroll():
+        """Follow a camera move: shift items, rebuild only past the drawn area."""
+        if scene["rect"] is None or not contains(scene["rect"], _view()):
+            redraw(); return
+        dx = cam["offset_x"] - scene["offset"][0]
+        dy = cam["offset_y"] - scene["offset"][1]
+        canvas.move("world", dx, dy)
+        scene["offset"] = (cam["offset_x"], cam["offset_y"])
+        _draw_grid()
 
     canvas.bind("<Button-2>",        _on_pan_start)
     canvas.bind("<B2-Motion>",       _on_pan_move)
@@ -811,13 +908,34 @@ def main(start_mainloop=True, autosave_dir=None):
         dx_w = (event.x - drag_data["last_sx"]) / cam["scale"]
         dy_w = (event.y - drag_data["last_sy"]) / cam["scale"]
         drag_data.update(last_sx=event.x, last_sy=event.y)
-        for move_id in drag_data.get("node_ids", {nid}):
+        moving = drag_data.get("node_ids", {nid})
+        for move_id in moving:
             pos = node_positions.get(move_id)
             if pos:
                 node_positions[move_id] = {
                     "x1": pos["x1"] + dx_w, "y1": pos["y1"] + dy_w,
                     "x2": pos["x2"] + dx_w, "y2": pos["y2"] + dy_w}
-        draw_all()
+        _redraw_moved(moving, dx_w * cam["scale"], dy_w * cam["scale"])
+
+    def _redraw_moved(moving, dx, dy):
+        if len(moving) > MOVE_ITEMS_LIMIT:
+            scene["grid"] = None  # positions changed; topology cache stays valid
+            redraw(); return
+        indexes = [_index(nid) for nid in moving]
+        for i in indexes:
+            canvas.move(f"n{i}", dx, dy)
+            canvas.delete(f"ef{i}", f"et{i}")
+        # Only edges touching the moving nodes can have changed; the cached
+        # incident list keeps a drag step off the whole edge set.
+        _, incident = _ensure_topology()
+        rect = scene["rect"]
+        for nid, number, target in {edge for nid in moving
+                                    for edge in incident.get(nid, ())}:
+            source, dest = node_positions.get(nid), node_positions.get(target)
+            if source and dest and (rect is None or edge_visible(source, dest, rect)):
+                _draw_edge(nid, number)
+        canvas.tag_lower("edge")
+        canvas.tag_lower("grid")
 
     def _on_node_release(e):
         if drag_data.get("moved"): draw_all()
@@ -859,9 +977,13 @@ def main(start_mainloop=True, autosave_dir=None):
         panel_status.config(text=f"selected {len(selected_node_ids)} node(s)")
         draw_all()
 
-    canvas.bind("<Button-1>", _on_canvas_press, add="+")
-    canvas.bind("<B1-Motion>", _on_canvas_drag, add="+")
-    canvas.bind("<ButtonRelease-1>", _on_canvas_release, add="+")
+    # Node and marquee handlers are bound to the canvas itself. Item bindings were
+    # lost as soon as a redraw deleted the item, which broke dragging.
+    for sequence, handlers in (("<Button-1>", (_on_node_press, _on_canvas_press)),
+                               ("<B1-Motion>", (_on_node_drag, _on_canvas_drag)),
+                               ("<ButtonRelease-1>", (_on_node_release, _on_canvas_release))):
+        for handler in handlers:
+            canvas.bind(sequence, handler, add="+")
 
     def _on_node_double_click(event=None, nid=None):
         nid = nid or (_get_node_at(event.x, event.y) if event else selected_node_id)
@@ -925,7 +1047,7 @@ def main(start_mainloop=True, autosave_dir=None):
         push_history()
         tree.nodes[new_id] = DialogueNode(new_id, src.speaker, src.text, [Choice(c.text, c.next_node_id, c.condition, list(c.effects)) for c in src.choices], src.is_ending)
         pos = node_positions[nid]
-        node_positions[new_id] = {k: v+40 for k, v in pos.items()}
+        node_positions[new_id] = free_spot(node_positions, pos["x1"] + 40, pos["y1"] + 40)
         selected_node_ids = {new_id}; selected_node_id = new_id
         _load_node_to_panel(new_id)
         panel_status.config(text=f"duplicated → {new_id}"); draw_all()
@@ -940,8 +1062,7 @@ def main(start_mainloop=True, autosave_dir=None):
         if not commit_panel(): return None
         new_id = _gen_id(); push_history()
         tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
-        node_positions[new_id] = {"x1": wx-NODE_W/2, "y1": wy-NODE_H/2,
-                                   "x2": wx+NODE_W/2, "y2": wy+NODE_H/2}
+        node_positions[new_id] = free_spot(node_positions, wx - NODE_W/2, wy - NODE_H/2)
         selected_node_ids = {new_id}; selected_node_id = new_id
         _load_node_to_panel(new_id)
         panel_status.config(text=f"created: {new_id}"); draw_all()
@@ -1011,12 +1132,8 @@ def main(start_mainloop=True, autosave_dir=None):
         new_id = _gen_id()
         tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
         base = node_positions.get(selected_node_id, {"x1": 0, "y1": 0})
-        x1, y1 = base["x1"], base["y1"] + NODE_H + 70
-        while any(pos["x1"] == x1 and pos["y1"] == y1
-                   for pos in node_positions.values()):
-            x1 += NODE_W + 40
-        node_positions[new_id] = {"x1": x1, "y1": y1,
-                                   "x2": x1 + NODE_W, "y2": y1 + NODE_H}
+        node_positions[new_id] = free_spot(node_positions, base["x1"],
+                                           base["y1"] + NODE_H + 70)
         next_var.set(new_id)
         panel_status.config(text=f"created and linked: {new_id}")
         draw_all(); schedule_title()
@@ -1117,7 +1234,7 @@ def main(start_mainloop=True, autosave_dir=None):
         push_history(); new_id = _gen_id()
         tree.nodes[new_id] = DialogueNode(new_id, "Speaker", "Dialogue text")
         cx, cy = screen_to_world((canvas.winfo_width() or CANVAS_W)/2, (canvas.winfo_height() or CANVAS_H)/2)
-        node_positions[new_id] = {"x1": cx-NODE_W/2, "y1": cy-NODE_H/2, "x2": cx+NODE_W/2, "y2": cy+NODE_H/2}
+        node_positions[new_id] = free_spot(node_positions, cx - NODE_W/2, cy - NODE_H/2)
         selected_node_ids = {new_id}; selected_node_id = new_id
         _load_node_to_panel(new_id)
         panel_status.config(text=f"created: {new_id}"); draw_all()
@@ -1191,6 +1308,7 @@ def main(start_mainloop=True, autosave_dir=None):
         _paste_count += 1
         mapping = paste_subgraph(tree, node_positions, _clipboard,
                                  offset=40 * _paste_count)
+        separate_group(node_positions, list(mapping.values()))
         selected_node_ids = set(mapping.values())
         selected_node_id = next(iter(selected_node_ids), None)
         if selected_node_id:
@@ -1263,6 +1381,7 @@ def main(start_mainloop=True, autosave_dir=None):
         _clear_panel(); init_positions()
         doc.mark_saved(_snapshot(), os.path.abspath(path))
         autosave_now()
+        _show_start_if_nothing_visible()
         draw_all(); refresh_highlights()
         note = " (old format: saving upgrades it to schema v2)" \
             if loaded.loaded_version < 2 else " ✓"
@@ -1280,6 +1399,7 @@ def main(start_mainloop=True, autosave_dir=None):
         _highlights_suppressed = False
         selected_node_id = "node_start"; selected_node_ids = {"node_start"}
         init_positions(); _load_node_to_panel("node_start")
+        _show_start_if_nothing_visible()
         doc.mark_saved(_snapshot(), None)  # clean, but no file yet
         autosave_now()
         draw_all(); refresh_highlights(); schedule_title()
@@ -1297,6 +1417,27 @@ def main(start_mainloop=True, autosave_dir=None):
         selected_node_id = nid; selected_node_ids = {nid}; _load_node_to_panel(nid); draw_all()
         return True
 
+
+    # ── AUTO LAYOUT ───────────────────────────────────────────────────────────
+    def _show_start_if_nothing_visible():
+        if visible_nodes(node_positions, _view(), pad=0): return
+        pos = node_positions.get(tree.start_node_id) or next(iter(node_positions.values()), None)
+        if not pos: return
+        cw, _ = _canvas_size()
+        cam["offset_x"] = cw/2 - (pos["x1"] + pos["x2"])/2 * cam["scale"]
+        cam["offset_y"] = 50 - pos["y1"] * cam["scale"]
+
+    def auto_layout():
+        """Arrange every node again, replacing saved positions. Undoable."""
+        if not tree.nodes or not commit_panel(): return False
+        push_history()
+        tree.positions = {}
+        node_positions.clear()
+        node_positions.update(compute_positions(tree, _canvas_size()[0], NODE_W, NODE_H, LEVEL_GAP))
+        _show_start_if_nothing_visible()
+        draw_all()
+        panel_status.config(text="auto layout applied · Ctrl+Z to undo")
+        return True
 
     # ── VARIABLES / EXPORT ────────────────────────────────────────────────────
     def apply_variables_text(text):
@@ -1656,6 +1797,8 @@ def main(start_mainloop=True, autosave_dir=None):
     window.bind("<Delete>", _key(lambda: delete_selected(confirm=True)))
     window.bind("<F2>", _key(lambda: _on_node_double_click()))
     window.bind("<Home>", _key(fit_to_view))
+    window.bind("<Control-l>", _key(auto_layout))
+    window.bind("<Control-L>", _key(auto_layout))
     window.bind("<Left>", _key(lambda: move_selected(-10, 0)))
     window.bind("<Right>", _key(lambda: move_selected(10, 0)))
     window.bind("<Up>", _key(lambda: move_selected(0, -10)))
@@ -1693,7 +1836,7 @@ def main(start_mainloop=True, autosave_dir=None):
         if not commit_panel(): return
         set_selection(ids)
         draw_all()
-    _ui_actions = {"add_node": add_node, "delete_node": delete_node, "undo": undo,
+    _ui_actions = {"auto_layout": auto_layout, "add_node": add_node, "delete_node": delete_node, "undo": undo,
                     "redo": redo, "save_node": save_node,
                     "rename_node_id": rename_node_id, "set_selected": _set_selected,
                     "open_json": open_json, "save_json": save_json,
