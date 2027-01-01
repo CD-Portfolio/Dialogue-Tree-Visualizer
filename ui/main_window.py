@@ -70,20 +70,23 @@ def _path(rel):
     return os.path.join(BASE_DIR, rel)
 
 # ── PALETTE ───────────────────────────────────────────────────────────────────
+# Dark professional theme (stage 10): charcoal canvas and panels, warm
+# off-white text, burgundy accent. Key names kept from the original palette
+# so every widget/dialog that reads C follows the theme automatically.
 C = {
-    "panel":       "#ffffff", "panel_fg":   "#2c2c2c",
-    "section":     "#f8f8f8", "row":        "#ffffff",
-    "array":       "#fafafa", "choice_idx": "#ffe0e0",
-    "blood":       "#cc0000", "blood_dim":  "#990000",
-    "blood_pale":  "#ff3333", "blood_faint":"#ffe0e0",
-    "plum_pale":   "#ff6666", "gold":       "#cc6600",
-    "gold_pale":   "#ff9933", "sky":        "#87CEEB",
-    "sky_light":   "#b8e4f9", "sky_dark":   "#5ba3c9",
-    "wire":        "#4a6a7a", "wire_dim":   "#6a8a9a",
-    "text":        "#2c2c2c", "text_dim":   "#666666",
-    "text_muted":  "#999999", "text_mono":  "#cc0000",
-    "text_italic": "#444444", "border_mid": "#ff9999",
-    "border_dark": "#ffcccc", "grid":       "#a8d8f0",
+    "panel":       "#1e1f24", "panel_fg":   "#ece7dd",
+    "section":     "#26282f", "row":        "#23252b",
+    "array":       "#202228", "choice_idx": "#4a2430",
+    "blood":       "#cf5f7c", "blood_dim":  "#a63d57",
+    "blood_pale":  "#e8a3b2", "blood_faint":"#3a222b",
+    "plum_pale":   "#c97b8c", "gold":       "#d9a441",
+    "gold_pale":   "#e8c07a", "sky":        "#17181d",
+    "sky_light":   "#262931", "sky_dark":   "#3a3f4c",
+    "wire":        "#8a93a6", "wire_dim":   "#565e70",
+    "text":        "#ece7dd", "text_dim":   "#a8a29a",
+    "text_muted":  "#7d7a74", "text_mono":  "#e08a9b",
+    "text_italic": "#d8d2c6", "border_mid": "#3d3f47",
+    "border_dark": "#2e3038", "grid":       "#22242c",
 }
 
 SPEAKER_TABS = {"Geralt": C["blood"], "Villager": C["blood_dim"],
@@ -164,9 +167,32 @@ def main(start_mainloop=True, autosave_dir=None):
     style = ttk.Style()
     style.theme_use("clam")
     for orient in ("Vertical", "Horizontal"):
-        style.configure(f"{orient}.TScrollbar", background=C["panel"],
-                        troughcolor=C["row"], bordercolor=C["border_mid"],
+        style.configure(f"{orient}.TScrollbar", background=C["section"],
+                        troughcolor=C["panel"], bordercolor=C["border_dark"],
                         arrowcolor=C["blood"], relief="flat")
+        style.map(f"{orient}.TScrollbar",
+                  background=[("active", C["blood_faint"])])
+    style.configure("TCombobox", fieldbackground=C["row"],
+                    background=C["section"], foreground=C["text"],
+                    arrowcolor=C["blood"], bordercolor=C["border_mid"],
+                    lightcolor=C["border_mid"], darkcolor=C["border_mid"],
+                    insertcolor=C["text"])
+    style.map("TCombobox",
+              fieldbackground=[("readonly", C["row"]), ("disabled", C["section"])],
+              foreground=[("disabled", C["text_dim"])])
+    window.option_add("*TCombobox*Listbox.background", C["row"])
+    window.option_add("*TCombobox*Listbox.foreground", C["text"])
+    window.option_add("*TCombobox*Listbox.selectBackground", C["blood_dim"])
+    window.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+    toolbar = tk.Frame(window, bg=C["section"],
+                       highlightthickness=1, highlightbackground=C["border_dark"])
+    toolbar.pack(side=tk.TOP, fill=tk.X)
+    tk.Label(toolbar, text="Dialogue Tree Visualizer", bg=C["section"],
+             fg=C["text"], font=("Georgia", 11, "bold")).pack(
+                 side=tk.LEFT, padx=(12, 4), pady=7)
+    tk.Label(toolbar, text="editor", bg=C["section"], fg=C["blood"],
+             font=MONO_SM).pack(side=tk.LEFT, padx=(0, 14), pady=7)
 
     main_frame = tk.Frame(window, bg=C["panel"])
     main_frame.pack(fill=tk.BOTH, expand=True)
@@ -227,6 +253,8 @@ def main(start_mainloop=True, autosave_dir=None):
         return tk.Entry(parent, bg=C["row"], fg=fg or C["text"], relief=tk.FLAT,
                         font=MONO, textvariable=textvariable,
                         insertbackground=C["text"],
+                        disabledbackground=C["section"],
+                        disabledforeground=C["text_dim"],
                         highlightthickness=1, highlightbackground=C["border_mid"],
                         highlightcolor=C["blood"])
 
@@ -269,7 +297,7 @@ def main(start_mainloop=True, autosave_dir=None):
     ending_var = tk.BooleanVar(value=False)
     ending_check = _prop_row("Ending", lambda p: tk.Checkbutton(
         p, text="is_ending", variable=ending_var, bg=C["row"], fg=C["blood"],
-        activebackground=C["row"], selectcolor=C["row"], font=MONO_SM, anchor="w",
+        activebackground=C["row"], selectcolor=C["blood_faint"], font=MONO_SM, anchor="w",
         command=lambda: schedule_title()))
 
     # ── DIALOGUE ──────────────────────────────────────────────────────────────────
@@ -707,7 +735,7 @@ def main(start_mainloop=True, autosave_dir=None):
         is_start = nid == tree.start_node_id
 
         if nid in _error_nodes:
-            canvas.create_rectangle(x1-4, y1-4, x2+4, y2+4, outline="#ff4400",
+            canvas.create_rectangle(x1-4, y1-4, x2+4, y2+4, outline="#e06c4f",
                                      width=2, dash=(3,2), tags=tag)
         if is_sel:
             canvas.create_rectangle(x1-3, y1-3, x2+3, y2+3, outline=C["blood"], width=2, tags=tag)
@@ -1813,6 +1841,19 @@ def main(start_mainloop=True, autosave_dir=None):
     if window.tk.call("tk", "windowingsystem") == "aqua":  # Cmd-Q on macOS
         window.createcommand("::tk::mac::Quit", request_close)
     window.bind("<Destroy>", _on_destroy, add="+")
+
+    # ── TOOLBAR ACTIONS ── (populated here, once every action exists)
+    for _label, _cmd in [("open", open_json), ("save", save_current),
+                         ("validate", open_validate),
+                         ("playtest", open_playtest),
+                         ("auto layout", auto_layout),
+                         ("fit view", fit_to_view)]:
+        tk.Button(toolbar, text=_label, bg=C["row"], fg=C["text_dim"],
+                  relief=tk.FLAT, font=MONO_SM, cursor="hand2", command=_cmd,
+                  highlightthickness=1, highlightbackground=C["border_mid"],
+                  activebackground=C["blood_faint"],
+                  activeforeground=C["blood_pale"],
+                  padx=10, pady=3).pack(side=tk.LEFT, padx=(0, 6), pady=6)
 
     # ── START ──
     init_positions()
