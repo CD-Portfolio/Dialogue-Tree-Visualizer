@@ -11,7 +11,7 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 ### Graph editor
 
 - Node-based dialogue representation on a 2D canvas, with directed edges and choice labels drawn between nodes
-- Drag-and-drop node positioning, mouse-wheel zoom (15% to 300%), and panning with the middle mouse button or Ctrl + left mouse button
+- Drag-and-drop node positioning, mouse-wheel zoom (2% to 300%), and panning with the middle mouse button or Ctrl + left mouse button
 - Node creation (button or right-click menu), duplication, deletion, and renaming, including inline rename on double-click
 - Side panel for editing the selected node's ID, speaker, text, and choices, then applying the changes
 - Right-click context menu on a node: rename, duplicate, set as start node, delete, jump to start
@@ -23,6 +23,12 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 - Delete key (and deleting several nodes) asks for confirmation; the start node is always kept
 - Keyboard: Delete, F2 inline rename, Ctrl+Shift+Z redo, arrow keys move the selection, Home fits the whole graph to the view
 - Node ID format is checked while typing: letters, digits, `_` or `-`, starting with a letter (unchanged legacy IDs in old files still load and edit)
+
+### Layout and large trees
+
+- "auto layout" (Ctrl+L) arranges the whole graph again and can be undone. Nodes are placed by depth under their parents, ordered to reduce crossings, and never overlap. Very wide layers wrap into several rows.
+- Saved positions are kept when a file is opened. Only nodes without one are placed automatically, clear of the others. New, duplicated and pasted nodes also avoid existing ones.
+- Only the part of the graph near the window is drawn (a uniform-grid spatial index in `core/viewport.py` keeps viewport queries fast on large trees; panning and dragging move canvas items instead of rebuilding them). Zoomed out below 55% nodes show just their ID, and below 30% they are plain boxes.
 
 ### Navigation and search
 
@@ -258,7 +264,10 @@ Dialogue-Tree-Visualizer/
     session.py         # dirty state, panel edit rules, autosave drafts
     editing.py         # ID format, selection rectangle, copy/paste subgraph
     playtest.py        # playtest session: walk, conditions, effects, rollback
-    layout.py          # BFS levels and canvas positions
+    layout.py          # layered, overlap-free canvas positions
+    viewport.py        # what to draw: grid-index culling and level of detail
+    synthetic.py       # large deterministic trees for benchmarks and tests
+  bench/bench.py       # layout and canvas benchmark
   ui/
     main_window.py     # Tkinter editor: canvas, side panel, search, validation UI
   tests/               # core, validation, layout and GUI smoke tests
@@ -274,28 +283,54 @@ Dialogue-Tree-Visualizer/
 - `ui/main_window.py` imports the model from `core`; importing it does not create a window (call `main()`), and it renders nodes and edges on a Tkinter canvas with editing, search, validation and undo/redo.
 - `main.py` uses the core model to print a dialogue file to the console in readable form.
 
+## Performance
+
+`bench/bench.py` builds synthetic trees and drives the real editor with generated mouse events:
+
+```bash
+python bench/bench.py            # needs a display; on headless Linux use xvfb-run -a
+python bench/bench.py --no-gui   # layout only
+```
+
+Measured on 1 January 2027 on one Linux container under Xvfb, 5,000 nodes:
+
+| | 4.0.0 | 4.1.0 |
+|---|---|---|
+| Open file | 995 ms | 315 ms |
+| Pan step | 799 ms | 3 ms |
+| Drag step | node did not follow | 3 ms |
+| Full redraw | 790 ms | 33 ms |
+| Canvas items after opening | 51,989 | 787 |
+| Auto-layout size | 142,760 x 4,288 px | 20,617 x 13,612 px |
+| Layout time | 6 ms | 37 ms |
+| Viewport query | linear scan | 0.03 ms grid vs 0.34 ms linear |
+
+Your numbers will differ, and a real display draws differently from Xvfb. After an edit the editor still checks the whole document for unsaved changes and validation errors (about 75 ms at 5,000 nodes).
+
 ## Testing status
 
-Automated tests (248) cover variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
+Automated tests (276) cover layout overlap, grid-index viewport culling, dragging, variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
 
 ```bash
 pip install -e ".[dev]"
 python -m pytest -m "not gui"   # headless
 DTV_REQUIRE_GUI=1 xvfb-run -a python -m pytest -m gui
-ruff check core ui tests main.py
+ruff check core ui tests bench main.py
 ```
 
 GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GUI tests under Xvfb with `DTV_REQUIRE_GUI=1` so they cannot silently skip.
 
 ## Limitations
 
+- In wrapped layers, edges can pass behind other nodes; there is no edge routing.
+- Auto-layout replaces every saved position. It does not arrange only a selection.
 - Desktop only: the editor is a Tkinter application and needs a display. There is no web or command-line editing interface.
 - One graph at a time: the editor works on a single dialogue file, with no project or multi-file management.
 - Conditions and effects are a small expression language (comparisons, boolean logic, `+ - *`, assignment); there are no functions, floats, or scripting hooks beyond that. Ink export was checked on 31 December 2026 by compiling and playing generated stories (including escaped text, conditional choices, effects and the all-conditional fallback) with inkjs 2.4.1; that is a manual check, not part of CI. Yarn export is regression-tested as text only and was not compiled by Yarn Spinner in this build.
 - Validation covers structure and logic syntax/types; reachability ignores conditions, so a choice that can never become true is not detected. It does not check writing quality.
 - Running two editors at once is not coordinated: the second may offer to recover the first one's live draft.
 - Autosave runs on a timer, so very recent input can be lost in a crash.
-- Performance with very large graphs has not been measured; every edit redraws the whole canvas.
+- Trees beyond 5,000 nodes have not been measured.
 - Copy/paste uses an internal clipboard only; it does not exchange nodes with other applications or editor windows.
 - The single-node "delete node" button deletes immediately; confirmation is asked for the Delete key and for deleting several nodes at once.
 - Playtest reads the live tree: editing nodes while the playtest window is open is reflected on the next playtest action, not instantly.
