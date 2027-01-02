@@ -9,7 +9,7 @@ import os
 import sys
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 
 # Resolve base directory - works both for plain .py and PyInstaller --onefile
 if getattr(sys, "frozen", False):
@@ -66,30 +66,20 @@ from core.routing import label_point, route_edge  # noqa: E402
 from core.logic import LogicError, format_variables, parse_variable_declarations  # noqa: E402
 from core.playtest import PlaytestSession  # noqa: E402
 from core.validation import validate_tree  # noqa: E402
+from core import theme as _theme  # noqa: E402
 
 
 def _path(rel):
     return os.path.join(BASE_DIR, rel)
 
 # ── PALETTE ───────────────────────────────────────────────────────────────────
-# Dark professional theme (stage 10): charcoal canvas and panels, warm
-# off-white text, burgundy accent. Key names kept from the original palette
-# so every widget/dialog that reads C follows the theme automatically.
-C = {
-    "panel":       "#1e1f24", "panel_fg":   "#ece7dd",
-    "section":     "#26282f", "row":        "#23252b",
-    "array":       "#202228", "choice_idx": "#4a2430",
-    "blood":       "#cf5f7c", "blood_dim":  "#a63d57",
-    "blood_pale":  "#e8a3b2", "blood_faint":"#3a222b",
-    "plum_pale":   "#c97b8c", "gold":       "#d9a441",
-    "gold_pale":   "#e8c07a", "sky":        "#17181d",
-    "sky_light":   "#262931", "sky_dark":   "#3a3f4c",
-    "wire":        "#8a93a6", "wire_dim":   "#565e70",
-    "text":        "#ece7dd", "text_dim":   "#a8a29a",
-    "text_muted":  "#7d7a74", "text_mono":  "#e08a9b",
-    "text_italic": "#d8d2c6", "border_mid": "#3d3f47",
-    "border_dark": "#2e3038", "grid":       "#22242c",
-}
+# Live colour table. Default is the Dark Burgundy preset (stage 10);
+# core.theme holds all presets plus manual per-role overrides, loaded
+# from the user config in main() and applied live by apply_theme().
+C = dict(_theme.PRESETS[_theme.DEFAULT_PRESET])
+_theme_state = {"preset": _theme.DEFAULT_PRESET, "custom": {}}
+_theme_config_path = None
+_theme_win = None
 
 SPEAKER_TABS = {"Geralt": C["blood"], "Villager": C["blood_dim"],
                 "Геральт": C["blood"], "Крестьянин": C["blood_dim"]}
@@ -145,9 +135,17 @@ def _startup_tree():
     return _default_tree(), None
 
 
-def main(start_mainloop=True, autosave_dir=None):
+def main(start_mainloop=True, autosave_dir=None, theme_config_path=None):
     """Create the editor window. Returns the Tk root (for smoke tests)."""
-    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _shortcuts_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed, selected_node_ids, _clipboard, _paste_count, _marquee, _playtest, _playtest_win, _playtest_widgets
+    global window, style, toolbar, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _shortcuts_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed, selected_node_ids, _clipboard, _paste_count, _marquee, _playtest, _playtest_win, _playtest_widgets, _theme_state, _theme_config_path, _theme_win
+    # ── THEME (loaded before any widget reads C) ─────────────────────────────────
+    _theme_config_path = theme_config_path or _theme.default_config_path()
+    _preset, _custom = _theme.load_theme(_theme_config_path)
+    _theme_state = {"preset": _preset, "custom": _custom}
+    C.update(_theme.resolve_palette(_preset, _custom))
+    SPEAKER_TABS.update({"Geralt": C["blood"], "Villager": C["blood_dim"],
+                         "Геральт": C["blood"], "Крестьянин": C["blood_dim"]})
+    _theme_win = None
     # ── WINDOW ────────────────────────────────────────────────────────────────────
     window = tk.Tk()
     window.geometry("1400x860")
@@ -168,24 +166,29 @@ def main(start_mainloop=True, autosave_dir=None):
 
     style = ttk.Style()
     style.theme_use("clam")
-    for orient in ("Vertical", "Horizontal"):
-        style.configure(f"{orient}.TScrollbar", background=C["section"],
-                        troughcolor=C["panel"], bordercolor=C["border_dark"],
-                        arrowcolor=C["blood"], relief="flat")
-        style.map(f"{orient}.TScrollbar",
-                  background=[("active", C["blood_faint"])])
-    style.configure("TCombobox", fieldbackground=C["row"],
-                    background=C["section"], foreground=C["text"],
-                    arrowcolor=C["blood"], bordercolor=C["border_mid"],
-                    lightcolor=C["border_mid"], darkcolor=C["border_mid"],
-                    insertcolor=C["text"])
-    style.map("TCombobox",
-              fieldbackground=[("readonly", C["row"]), ("disabled", C["section"])],
-              foreground=[("disabled", C["text_dim"])])
-    window.option_add("*TCombobox*Listbox.background", C["row"])
-    window.option_add("*TCombobox*Listbox.foreground", C["text"])
-    window.option_add("*TCombobox*Listbox.selectBackground", C["blood_dim"])
-    window.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+    def _configure_styles():
+        """ttk styles + combobox drop-down colours from the live palette."""
+        for orient in ("Vertical", "Horizontal"):
+            style.configure(f"{orient}.TScrollbar", background=C["section"],
+                            troughcolor=C["panel"], bordercolor=C["border_dark"],
+                            arrowcolor=C["blood"], relief="flat")
+            style.map(f"{orient}.TScrollbar",
+                      background=[("active", C["blood_faint"])])
+        style.configure("TCombobox", fieldbackground=C["row"],
+                        background=C["section"], foreground=C["text"],
+                        arrowcolor=C["blood"], bordercolor=C["border_mid"],
+                        lightcolor=C["border_mid"], darkcolor=C["border_mid"],
+                        insertcolor=C["text"])
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", C["row"]), ("disabled", C["section"])],
+                  foreground=[("disabled", C["text_dim"])])
+        window.option_add("*TCombobox*Listbox.background", C["row"])
+        window.option_add("*TCombobox*Listbox.foreground", C["text"])
+        window.option_add("*TCombobox*Listbox.selectBackground", C["blood_dim"])
+        window.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+
+    _configure_styles()
 
     toolbar = tk.Frame(window, bg=C["section"],
                        highlightthickness=1, highlightbackground=C["border_dark"])
@@ -1837,6 +1840,185 @@ def main(start_mainloop=True, autosave_dir=None):
         win.bind("<Escape>", lambda e: win.destroy()); _search()
 
 
+    # ── THEME CUSTOMIZATION ───────────────────────────────────────────────────
+    _COLOR_OPTS = ("bg", "fg", "highlightbackground", "highlightcolor",
+                   "insertbackground", "selectbackground", "selectforeground",
+                   "activebackground", "activeforeground", "disabledforeground",
+                   "disabledbackground", "readonlybackground", "troughcolor")
+
+    def apply_theme(preset=None, custom=None, save=True):
+        """Apply a preset and/or manual role colours live, without restart.
+
+        Existing widgets are recoloured by mapping every old palette value
+        to its new one; the canvas redraws from C directly. The choice is
+        persisted to the user theme config unless save=False.
+        """
+        global _theme_state
+        if preset is not None:
+            _theme_state["preset"] = preset if preset in _theme.PRESETS \
+                else _theme.DEFAULT_PRESET
+        if custom is not None:
+            _theme_state["custom"] = _theme.validate_custom(custom)
+        old = dict(C)
+        new = _theme.resolve_palette(_theme_state["preset"],
+                                     _theme_state["custom"])
+        C.update(new)
+        SPEAKER_TABS.update({"Geralt": C["blood"], "Villager": C["blood_dim"],
+                             "Геральт": C["blood"],
+                             "Крестьянин": C["blood_dim"]})
+        color_map = {}
+        for key in _theme.PALETTE_KEYS:
+            color_map.setdefault(old[key].lower(), new[key])
+        stack = [window]
+        while stack:
+            widget = stack.pop()
+            stack.extend(widget.winfo_children())
+            for opt in _COLOR_OPTS:
+                try:
+                    current = _theme.normalize_color(str(widget.cget(opt)))
+                except tk.TclError:
+                    continue
+                if current in color_map and color_map[current] != current:
+                    try:
+                        widget.configure(**{opt: color_map[current]})
+                    except tk.TclError:
+                        pass
+        window.configure(bg=C["panel"])
+        toolbar.configure(bg=C["section"],
+                          highlightbackground=C["border_dark"])
+        main_frame.configure(bg=C["panel"])
+        canvas.configure(bg=C["sky"])
+        for frame in (panel_outer, panel_canvas, panel):
+            frame.configure(bg=C["panel"])
+        _configure_styles()
+        draw_all()
+        if save:
+            try:
+                _theme.save_theme(_theme_state["preset"],
+                                  _theme_state["custom"], _theme_config_path)
+            except OSError:
+                pass  # theme still applies for this session
+        return {"preset": _theme_state["preset"],
+                "custom": dict(_theme_state["custom"])}
+
+    def open_theme():
+        global _theme_win
+        if _theme_win and tk.Toplevel.winfo_exists(_theme_win):
+            _theme_win.lift(); _theme_win.focus_force(); return
+        _theme_win = win = tk.Toplevel(window)
+        win.title("Theme"); win.geometry("470x680")
+        win.configure(bg=C["panel"])
+        tk.Label(win, text="Theme", bg=C["panel"], fg=C["text"],
+                 font=("Georgia", 13, "bold")).pack(anchor="w", padx=16,
+                                                    pady=(14, 2))
+        status = tk.Label(win, text="", bg=C["panel"], fg=C["text_dim"],
+                          font=MONO_SM)
+        status.pack(anchor="w", padx=16, pady=(0, 10))
+
+        tk.Label(win, text="PRESETS", bg=C["panel"], fg=C["blood"],
+                 font=MONO_SM).pack(anchor="w", padx=16)
+        preset_frame = tk.Frame(win, bg=C["panel"])
+        preset_frame.pack(fill=tk.X, padx=16, pady=(4, 12))
+        for i, name in enumerate(_theme.PRESETS):
+            pal = _theme.PRESETS[name]
+            btn = tk.Button(
+                preset_frame, text=name, bg=pal["section"], fg=pal["text"],
+                relief=tk.FLAT, font=MONO, cursor="hand2",
+                highlightthickness=2, highlightbackground=pal["blood_dim"],
+                activebackground=pal["blood_faint"],
+                activeforeground=pal["text"],
+                command=lambda n=name: _pick_preset(n))
+            btn.grid(row=i // 2, column=i % 2, sticky="ew", padx=3, pady=3)
+        preset_frame.columnconfigure(0, weight=1)
+        preset_frame.columnconfigure(1, weight=1)
+
+        tk.Label(win, text="CUSTOM COLOURS  (click a swatch, or type hex "
+                           "and press Enter)",
+                 bg=C["panel"], fg=C["blood"], font=MONO_SM).pack(
+                     anchor="w", padx=16)
+        rows_frame = tk.Frame(win, bg=C["panel"])
+        rows_frame.pack(fill=tk.X, padx=16, pady=(4, 12))
+        swatches, hex_vars = {}, {}
+        for role, (label, _key) in _theme.CUSTOM_ROLES.items():
+            row = tk.Frame(rows_frame, bg=C["row"])
+            row.pack(fill=tk.X, pady=1)
+            tk.Label(row, text=label, bg=C["row"], fg=C["text"], font=MONO,
+                     width=24, anchor="w").pack(side=tk.LEFT, padx=8, pady=4)
+            swatch = tk.Button(row, text="  ", relief=tk.FLAT, cursor="hand2",
+                               highlightthickness=1,
+                               highlightbackground=C["border_mid"],
+                               command=lambda r=role: _pick_color(r))
+            swatch.pack(side=tk.LEFT, padx=(0, 8), pady=4)
+            swatches[role] = swatch
+            var = tk.StringVar()
+            hex_vars[role] = var
+            entry = tk.Entry(row, textvariable=var, bg=C["row"],
+                             fg=C["text_mono"], relief=tk.FLAT, font=MONO,
+                             width=10, insertbackground=C["text"],
+                             highlightthickness=1,
+                             highlightbackground=C["border_mid"])
+            entry.pack(side=tk.LEFT, pady=4)
+            entry.bind("<Return>", lambda e, r=role: _type_color(r))
+
+        def _refresh():
+            custom = _theme_state["custom"]
+            status.config(
+                text=f"Current: {_theme_state['preset']}"
+                     + (f" + {len(custom)} custom colour(s)" if custom else "")
+                     + "  ·  saved automatically")
+            for role in _theme.CUSTOM_ROLES:
+                color = _theme.role_color(C, role)
+                swatches[role].configure(bg=color, activebackground=color)
+                hex_vars[role].set(color)
+
+        def _pick_preset(name):
+            apply_theme(preset=name, custom={})
+            _refresh()
+
+        def _pick_color(role):
+            _rgb, hex_color = colorchooser.askcolor(
+                color=_theme.role_color(C, role),
+                title=_theme.CUSTOM_ROLES[role][0], parent=win)
+            if hex_color:
+                custom = dict(_theme_state["custom"])
+                custom[role] = hex_color
+                apply_theme(custom=custom)
+                _refresh()
+
+        def _type_color(role):
+            color = _theme.normalize_color(hex_vars[role].get())
+            if not color:
+                status.config(text=f"Not a hex colour: {hex_vars[role].get()}"
+                                   "  (use #rrggbb)")
+                return
+            custom = dict(_theme_state["custom"])
+            custom[role] = color
+            apply_theme(custom=custom)
+            _refresh()
+
+        btn_row = tk.Frame(win, bg=C["panel"])
+        btn_row.pack(fill=tk.X, padx=16, pady=(0, 12))
+        tk.Button(btn_row, text="Reset custom colours", bg=C["section"],
+                  fg=C["text"], relief=tk.FLAT, font=MONO_SM, cursor="hand2",
+                  activebackground=C["blood_faint"],
+                  activeforeground=C["blood_pale"],
+                  command=lambda: (apply_theme(custom={}), _refresh())
+                  ).pack(side=tk.LEFT, padx=(0, 6))
+        tk.Button(btn_row, text="Reset all", bg=C["section"], fg=C["text"],
+                  relief=tk.FLAT, font=MONO_SM, cursor="hand2",
+                  activebackground=C["blood_faint"],
+                  activeforeground=C["blood_pale"],
+                  command=lambda: (apply_theme(
+                      preset=_theme.DEFAULT_PRESET, custom={}), _refresh())
+                  ).pack(side=tk.LEFT)
+        tk.Button(win, text="Close", bg=C["section"], fg=C["blood"],
+                  relief=tk.FLAT, font=MONO, cursor="hand2",
+                  activebackground=C["blood_faint"],
+                  activeforeground=C["blood_pale"],
+                  command=win.destroy).pack(fill=tk.X, padx=16, pady=(0, 14))
+        _refresh()
+        win.bind("<Escape>", lambda e: win.destroy())
+
     # ── KEYBOARD SHORTCUTS HELP ───────────────────────────────────────────────
     SHORTCUTS = [
         ("Ctrl+O", "open dialogue (JSON, Yarn or Ink)"),
@@ -1848,6 +2030,7 @@ def main(start_mainloop=True, autosave_dir=None):
         ("Ctrl+Y / Ctrl+Shift+Z", "redo"),
         ("Ctrl+C / Ctrl+V", "copy / paste selected nodes"),
         ("Ctrl+L", "auto layout (undoable)"),
+        ("Ctrl+T", "theme settings (presets and custom colours)"),
         ("F1", "this shortcuts window"),
         ("F2", "rename selected node inline"),
         ("Delete", "delete selected nodes (asks first)"),
@@ -1917,6 +2100,8 @@ def main(start_mainloop=True, autosave_dir=None):
     window.bind("<Control-v>", _key(paste_selection))
     window.bind("<Control-V>", _key(paste_selection))
     window.bind("<F1>", lambda e: (open_shortcuts(), "break")[1])
+    window.bind("<Control-t>", lambda e: (open_theme(), "break")[1])
+    window.bind("<Control-T>", lambda e: (open_theme(), "break")[1])
     window.bind("<Control-n>", lambda e: (new_dialogue(), "break")[1])
     window.bind("<Control-N>", lambda e: (new_dialogue(), "break")[1])
     window.protocol("WM_DELETE_WINDOW", request_close)
@@ -1930,6 +2115,7 @@ def main(start_mainloop=True, autosave_dir=None):
                          ("playtest", open_playtest),
                          ("auto layout", auto_layout),
                          ("fit view", fit_to_view),
+                         ("theme", open_theme),
                          ("shortcuts", open_shortcuts)]:
         tk.Button(toolbar, text=_label, bg=C["row"], fg=C["text_dim"],
                   relief=tk.FLAT, font=MONO_SM, cursor="hand2", command=_cmd,
@@ -1987,6 +2173,10 @@ def main(start_mainloop=True, autosave_dir=None):
                     "apply_variables_text": apply_variables_text,
                     "open_export": open_export,
                     "open_shortcuts": open_shortcuts,
+                    "open_theme": open_theme,
+                    "apply_theme": apply_theme,
+                    "get_theme": lambda: {"preset": _theme_state["preset"],
+                                          "custom": dict(_theme_state["custom"])},
                     "export_to": export_to,
                     "playtest_choose": playtest_choose,
                     "playtest_back": playtest_back,
