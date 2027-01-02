@@ -22,13 +22,14 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 - Multi-select with Shift-click or by dragging a selection rectangle on empty canvas; drag moves the whole selection, arrow keys nudge it by 10 px
 - Copy/paste (Ctrl+C / Ctrl+V) of a selected subgraph: pasted IDs are renamed (`_copy`, `_copy2`, ...) and links inside the copied set are remapped, links outside keep their target, and variables the copied choices mention are declared if missing (existing declarations win)
 - Delete key (and deleting several nodes) asks for confirmation; the start node is always kept
-- Keyboard: Delete, F2 inline rename, Ctrl+Shift+Z redo, arrow keys move the selection, Home fits the whole graph to the view
+- Keyboard: Delete, F2 inline rename, Ctrl+Shift+Z redo, arrow keys move the selection, Home fits the whole graph to the view. Press F1 or the "shortcuts" toolbar button for the full list
 - Node ID format is checked while typing: letters, digits, `_` or `-`, starting with a letter (unchanged legacy IDs in old files still load and edit)
 
 ### Layout and large trees
 
 - "auto layout" (Ctrl+L) arranges the whole graph again and can be undone. Nodes are placed by depth under their parents, ordered to reduce crossings, and never overlap. Very wide layers wrap into several rows.
 - Saved positions are kept when a file is opened. Only nodes without one are placed automatically, clear of the others. New, duplicated and pasted nodes also avoid existing ones.
+- Edges are routed around nearby cards (candidate elbow heights scored by how many card interiors they cross, in `core/routing.py`) and fan out from separate ports, instead of one fixed midpoint elbow that often ran behind unrelated nodes
 - Only the part of the graph near the window is drawn (a uniform-grid spatial index in `core/viewport.py` keeps viewport queries fast on large trees; panning and dragging move canvas items instead of rebuilding them). Zoomed out below 55% nodes show just their ID, and below 30% they are plain boxes.
 
 ### Navigation and search
@@ -58,6 +59,13 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 - QA/localisation line IDs must be unique; a node named like a generated choice ID is refused instead of producing colliding lines
 - Exit codes: 0 written, 1 cannot export in that format, 2 file or usage error. An existing output file needs `--force`, the input file itself is never overwritten, and writes are atomic (temp file, then rename)
 
+### Import (Yarn / Ink)
+
+- "open…" (Ctrl+O) also opens `.yarn` and `.ink` files, or use `python -m core.importer story.yarn -o story.json [--force]`
+- Import covers what the exporter emits plus the common hand-written shapes: Yarn nodes, `<<declare>>`, options with `<<if>>`/`<<set>>`/`<<jump>>`, `<<stop>>`; Ink `VAR`, knots, conditional choices, `~` effects and diverts. Export then import round-trips the example dialogue exactly
+- Anything outside that subset (other Yarn commands, Ink stitches/functions/lists/tunnels/gathers, inline logic in text, node-level effects) is refused with the line number instead of being silently dropped. Speaker detection splits on the first `": "` when the prefix looks like a name, which is the one unavoidable ambiguity
+- An imported script is not linked to a file; save it as JSON to keep editing
+
 ### Validation
 
 The validate action reports structural problems:
@@ -85,35 +93,31 @@ Nodes with errors or warnings are highlighted on the canvas and the highlights u
 
 ## Screenshots
 
-### Main Editor
+### Dark editor theme
 
-<img width="1920" height="1020" src="https://github.com/user-attachments/assets/977a1d3a-9718-4119-8eab-88b15f79b448" />
+![Dark editor theme](docs/screenshots/editor-dark.png)
 
-Core editing interface with node-based dialogue graph representation.
+Charcoal canvas, burgundy accent, top toolbar, node cards and the editing panel.
 
-### Branching Dialogue
+### Playtest
 
-<img width="1920" height="1020" src="https://github.com/user-attachments/assets/aa89db0c-ea8d-47ec-b6e1-33d9dda605db" />
+![Playtest window](docs/screenshots/playtest-dark.png)
 
-Example of branching dialogue structure with multiple paths between nodes.
+Playing the dialogue from the start node, with conditions, effects and history.
 
-### Editing Workflow
+### Large example (600 nodes)
 
-<img width="1920" height="1020" src="https://github.com/user-attachments/assets/a15595a0-44b9-4f2f-ac0b-ad36f0ac0bc3" />
+![Large example dialogue](docs/screenshots/large-example-dark.png)
 
-Node editing workflow showing inline modifications and graph restructuring.
+`data/large_example_dialogue.json` - a deterministic 600-node branching quest
+(regenerate with `python tools/generate_large_example.py`) for trying layout,
+fit view and edge routing at scale.
 
-### Validation System
+### Keyboard shortcuts
 
-<img width="477" height="540" src="https://github.com/user-attachments/assets/f306845c-eacb-40eb-860c-c33dcb524fa3" />
+![Keyboard shortcuts window](docs/screenshots/shortcuts-dark.png)
 
-Validation output highlighting structural issues in the dialogue graph.
-
-### Validation Overview
-
-<img width="1920" height="1020" src="https://github.com/user-attachments/assets/c1503623-f199-46b2-921f-bd4bd56b32ab" />
-
-Graph-level validation view showing detected issues across the dialogue structure.
+F1 or the "shortcuts" toolbar button lists every shortcut.
 
 ## Requirements
 
@@ -122,6 +126,18 @@ Graph-level validation view showing detected issues across the dialogue structur
 - No external Python dependencies, so there is nothing to install from `requirements.txt`
 
 ## Running
+
+### Windows exe (no Python needed)
+
+A ready `DialogueTreeVisualizer.exe` is attached to each
+[GitHub Release](https://github.com/CD-Portfolio/Dialogue-Tree-Visualizer/releases).
+It is built by the `Release Windows exe` workflow
+(`.github/workflows/release.yml`) on a Windows runner with PyInstaller
+when a `v*` tag is pushed, or manually from the Actions tab. The exe
+exists only after that workflow has run for the version; if no release
+is listed yet, run the editor from source below.
+
+### From source
 
 Clone the repository:
 
@@ -138,7 +154,7 @@ python ui/main_window.py
 python -m ui.main_window
 ```
 
-On startup the editor looks for `ui/data/demo_dialogue.json`. If that file is missing or empty, it opens with a small built-in demo dialogue instead. Use the "open json" and "save json" buttons in the side panel to load and save your own files.
+On startup the editor looks for `ui/data/demo_dialogue.json`. If that file is missing or empty, it opens with a small built-in demo dialogue instead. Use the "open…" and "save" buttons in the side panel to load and save your own files.
 
 There is also a small console entry point that prints a dialogue tree as text:
 
@@ -306,24 +322,24 @@ Measured on 1 January 2027 on one Linux container under Xvfb, 5,000 nodes:
 | Layout time | 6 ms | 37 ms |
 | Viewport query | linear scan | 0.03 ms grid vs 0.34 ms linear |
 
-Your numbers will differ, and a real display draws differently from Xvfb. After an edit the editor still checks the whole document for unsaved changes and validation errors (about 75 ms at 5,000 nodes).
+With edge routing (4.3.0) a full redraw at 5,000 nodes measured about 45 ms on the same setup, against 33 ms for the old fixed elbow; pan and drag steps are unchanged because they move canvas items. Your numbers will differ, and a real display draws differently from Xvfb. After an edit the editor still checks the whole document for unsaved changes and validation errors (about 75 ms at 5,000 nodes).
 
 ## Testing status
 
-Automated tests (276) cover layout overlap, grid-index viewport culling, dragging, variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
+Automated tests (286) cover Yarn/Ink import round-trips, edge routing around cards, the 600-node example, layout overlap, grid-index viewport culling, dragging, variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
 
 ```bash
 pip install -e ".[dev]"
 python -m pytest -m "not gui"   # headless
 DTV_REQUIRE_GUI=1 xvfb-run -a python -m pytest -m gui
-ruff check core ui tests bench main.py
+ruff check core ui tests bench tools main.py
 ```
 
 GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GUI tests under Xvfb with `DTV_REQUIRE_GUI=1` so they cannot silently skip.
 
 ## Limitations
 
-- In wrapped layers, edges can pass behind other nodes; there is no edge routing.
+- Edge routing avoids nearby cards where an elbow route can, but it is not full graph routing: on very dense wrapped layers some edges still pass behind nodes, and there is no edge bundling.
 - Auto-layout replaces every saved position. It does not arrange only a selection.
 - Desktop only: the editor is a Tkinter application and needs a display. There is no web or command-line editing interface.
 - One graph at a time: the editor works on a single dialogue file, with no project or multi-file management.
