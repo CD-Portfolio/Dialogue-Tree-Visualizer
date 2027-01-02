@@ -10,7 +10,8 @@ By Khasan Khodjaev, a third-year Software Engineering student at Sungkyunkwan Un
 
 ### Graph editor
 
-- Dark professional editor theme: charcoal canvas and panels, burgundy accent, and a top toolbar (open, save, validate, playtest, auto layout, fit view)
+- Customizable editor theme ("theme" toolbar button or Ctrl+T): presets Dark Burgundy (default), Light, Dark Blue, Dark Green and High Contrast, plus manual colour pickers / hex fields for canvas, panel, node card, header accent, text, edges and choice labels. Changes apply live without restart, derived shades keep the scheme coherent, and the choice is saved per user (Windows `%APPDATA%\DialogueTreeVisualizer\theme.json`, macOS `~/Library/Application Support/DialogueTreeVisualizer/theme.json`, Linux `$XDG_CONFIG_HOME/dialogue-tree-visualizer/theme.json`; override with `DTV_THEME_CONFIG`). A missing or corrupt config falls back to Dark Burgundy
+- Top toolbar: open, save, validate, playtest, auto layout, fit view, theme, shortcuts
 - Node-based dialogue representation on a 2D canvas, with directed edges and choice labels drawn between nodes
 - Drag-and-drop node positioning, mouse-wheel zoom (2% to 300%), and panning with the middle mouse button or Ctrl + left mouse button
 - Node creation (button or right-click menu), duplication, deletion, and renaming, including inline rename on double-click
@@ -112,6 +113,17 @@ Playing the dialogue from the start node, with conditions, effects and history.
 `data/large_example_dialogue.json` - a deterministic 600-node branching quest
 (regenerate with `python tools/generate_large_example.py`) for trying layout,
 fit view and edge routing at scale.
+
+### Theme settings and Light preset
+
+![Theme settings window](docs/screenshots/theme-settings.png)
+
+Presets and manual per-role colours; everything applies live and is saved
+automatically.
+
+![Light preset](docs/screenshots/editor-light.png)
+
+The Light preset: same editor, warm paper canvas and panels.
 
 ### Keyboard shortcuts
 
@@ -284,6 +296,7 @@ Dialogue-Tree-Visualizer/
     layout.py          # layered, overlap-free canvas positions
     viewport.py        # what to draw: grid-index culling and level of detail
     synthetic.py       # large deterministic trees for benchmarks and tests
+    theme.py           # theme presets, custom colours, per-user config
   bench/bench.py       # layout and canvas benchmark
   ui/
     main_window.py     # Tkinter editor: canvas, side panel, search, validation UI
@@ -326,7 +339,7 @@ With edge routing (4.3.0) a full redraw at 5,000 nodes measured about 45 ms on t
 
 ## Testing status
 
-Automated tests (286) cover Yarn/Ink import round-trips, edge routing around cards, the 600-node example, layout overlap, grid-index viewport culling, dragging, variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
+Automated tests (296) cover theme presets, custom-colour validation, theme persistence and corrupt-config fallback, live theme application in the GUI, Yarn/Ink import round-trips, edge routing around cards, the 600-node example, layout overlap, grid-index viewport culling, dragging, variables/conditions/effects and export, the loader and migration, validation and its command line, layout, dirty state, panel edit rules, strict autosave draft reading and recovery, close confirmation, new/open/save behaviour, the clickable validation report, multi-select/marquee/copy-paste, the choice target drop-down, playtest (including broken links), and the editor in a real window (under Xvfb).
 
 ```bash
 pip install -e ".[dev]"
@@ -350,6 +363,7 @@ GitHub Actions runs the headless suite and ruff on Python 3.10-3.12, plus the GU
 - Trees beyond 5,000 nodes have not been measured.
 - Copy/paste uses an internal clipboard only; it does not exchange nodes with other applications or editor windows.
 - The single-node "delete node" button deletes immediately; confirmation is asked for the Delete key and for deleting several nodes at once.
+- Theme customization covers the editor and its own dialogs; native file open/save and message boxes keep the operating system styling, and hand-picked colours are not checked for contrast - a text colour close to the panel colour can make labels hard to read (reset buttons in the theme window restore a preset).
 - Playtest reads the live tree: editing nodes while the playtest window is open is reflected on the next playtest action, not instantly.
 
 ## Related projects
