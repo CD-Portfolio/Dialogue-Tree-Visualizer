@@ -43,7 +43,7 @@ jobs:
       - name: Export CLI on the example file
         run: |
           for f in qa localisation yarn ink; do
-            python -m core.exporter data/example_dialogue.json --format "$f" -o "$RUNNER_TEMP/out.$f"
+            python -m core.exporter data/example_dialogue.json --format "$f" -o "$RUNNER_TEMP/out.$f" --force
           done
 
   gui-smoke:
