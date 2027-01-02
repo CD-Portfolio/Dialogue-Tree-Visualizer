@@ -1,0 +1,52 @@
+name: Release Windows exe
+
+# Builds DialogueTreeVisualizer.exe on a Windows runner with PyInstaller
+# and attaches it to a GitHub Release. Runs on a version tag (v*) or
+# manually from the Actions tab (workflow_dispatch), in which case the
+# release is created for the version in pyproject.toml if the tag does
+# not exist yet. The exe only exists after this workflow has run.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+      - name: Build exe
+        run: pyinstaller --noconfirm main_window.spec
+      - name: Smoke-test the exe starts
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\DialogueTreeVisualizer.exe -PassThru
+          Start-Sleep -Seconds 8
+          if ($p.HasExited) { throw "exe exited immediately with $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/*') {
+            $tag = $env:GITHUB_REF -replace 'refs/tags/',''
+          } else {
+            $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+            $tag = "v$version"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Publish release with exe
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Dialogue Tree Visualizer ${{ steps.tag.outputs.tag }}
+          files: dist/DialogueTreeVisualizer.exe
+          generate_release_notes: true
