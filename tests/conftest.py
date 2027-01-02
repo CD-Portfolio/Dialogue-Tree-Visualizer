@@ -34,6 +34,7 @@ DIALOGS = ("showerror", "showwarning", "showinfo", "askyesno", "askyesnocancel")
 def _isolate(tmp_path, monkeypatch):
     """Never touch the real autosave folder, and never block on a modal dialog."""
     monkeypatch.setenv("DTV_AUTOSAVE_DIR", str(tmp_path / "autosave"))
+    monkeypatch.setenv("DTV_THEME_CONFIG", str(tmp_path / "theme.json"))
     try:
         from tkinter import filedialog, messagebox
     except ImportError:
