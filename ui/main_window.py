@@ -61,6 +61,8 @@ from core.session import (  # noqa: E402
     snapshot,
 )
 from core.exporter import ExportError, export_tree, write_export_text  # noqa: E402
+from core.importer import ImportFailure, import_file  # noqa: E402
+from core.routing import label_point, route_edge  # noqa: E402
 from core.logic import LogicError, format_variables, parse_variable_declarations  # noqa: E402
 from core.playtest import PlaytestSession  # noqa: E402
 from core.validation import validate_tree  # noqa: E402
@@ -145,7 +147,7 @@ def _startup_tree():
 
 def main(start_mainloop=True, autosave_dir=None):
     """Create the editor window. Returns the Tk root (for smoke tests)."""
-    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed, selected_node_ids, _clipboard, _paste_count, _marquee, _playtest, _playtest_win, _playtest_widgets
+    global window, style, main_frame, canvas, panel_outer, panel_canvas, panel_scroll, panel, panel_win, bc_frame, bc_inner, bc_node_lbl, node_id_var, speaker_var, type_var, id_entry, type_row, speaker_entry, text_frame, text_entry, ch_bar, ch_inner, ch_count_lbl, add_ch_btn, choices_frame, choice_rows, pos_var, edges_in_var, edges_out_var, zoom_row, zoom_lbl, act_frame, sf, sg, panel_status, tree, selected_node_id, _error_nodes, node_positions, drag_data, cam, pan_data, ctrl_drag, _undo_stack, _redo_stack, _search_win, _shortcuts_win, _startup_error, _ui_actions, doc, autosave, panel_baseline, ending_var, ending_check, _title_job, _autosave_job, _highlights_suppressed, selected_node_ids, _clipboard, _paste_count, _marquee, _playtest, _playtest_win, _playtest_widgets
     # ── WINDOW ────────────────────────────────────────────────────────────────────
     window = tk.Tk()
     window.geometry("1400x860")
@@ -356,7 +358,7 @@ def main(start_mainloop=True, autosave_dir=None):
     _btn(act_frame, "revert panel edits", C["section"], lambda: revert_panel(), full=True)
     for row_items in [
         [("+  new node",  lambda: add_node()),       ("⌘F  find",     lambda: open_search())],
-        [("💾 save",      lambda: save_current()),    ("📂 open json", lambda: open_json())],
+        [("💾 save",      lambda: save_current()),    ("📂 open…", lambda: open_json())],
         [("new dialogue", lambda: new_dialogue()),    ("save as",      lambda: save_json())],
         [("validate",     lambda: open_validate()),   ("undo (^Z)",    lambda: undo())],
         [("▶ playtest",   lambda: open_playtest()),   ("fit view",     lambda: fit_to_view())],
@@ -636,7 +638,7 @@ def main(start_mainloop=True, autosave_dir=None):
     # Only items near the viewport exist on the canvas. Everything except the
     # grid is tagged "world", so panning moves items instead of rebuilding them.
     scene = {"rect": None, "offset": (0.0, 0.0), "index": {},
-             "grid": None, "edges": None, "incident": None}
+             "grid": None, "edges": None, "incident": None, "visible": []}
 
     def _invalidate_scene_index():
         # Positions or topology may have changed; camera-only redraws
@@ -694,6 +696,9 @@ def main(start_mainloop=True, autosave_dir=None):
         """
         canvas.delete("all")
         scene["index"].clear()
+        scene["visible"] = [(nid, node_positions[nid])
+                            for nid in _ensure_grid().query(_view(margin=0.5))
+                            if nid in node_positions]
         scene["rect"] = rect = _view(margin=0.5)
         scene["offset"] = (cam["offset_x"], cam["offset_y"])
         _draw_grid()
@@ -797,19 +802,31 @@ def main(start_mainloop=True, autosave_dir=None):
         choice = tree.nodes[nid].choices[number]
         s, e = node_positions[nid], node_positions[choice.next_node_id]
         sc, detail = cam["scale"], detail_level(cam["scale"])
-        sx_m, sy_b = _sx((s["x1"]+s["x2"])/2), _sy(s["y2"])
-        ex_m, ey_t = _sx((e["x1"]+e["x2"])/2), _sy(e["y1"])
         tags = ("world", "edge", f"ef{_index(nid)}", f"et{_index(choice.next_node_id)}")
         col = C["blood"] if nid == tree.start_node_id else C["blood_dim"]
         if detail == "box":
-            canvas.create_line(sx_m, sy_b, ex_m, ey_t, fill=col, tags=tags)
+            canvas.create_line(_sx((s["x1"]+s["x2"])/2), _sy(s["y2"]),
+                               _sx((e["x1"]+e["x2"])/2), _sy(e["y1"]),
+                               fill=col, tags=tags)
             return
-        my = (sy_b + ey_t) / 2
-        canvas.create_line(sx_m, sy_b, sx_m, my, ex_m, my, ex_m, ey_t,
-                            arrow=tk.LAST, fill=col, width=max(1, int(1.5*sc)),
-                            smooth=True, tags=tags)
+        # Route around nearby cards instead of a fixed midpoint elbow.
+        # Obstacles come from the grid index over the edge corridor, so
+        # cost tracks the viewport, not the whole graph.
+        siblings = len(tree.nodes[nid].choices)
+        port = (number - (siblings - 1) / 2) * 28
+        lo_x, hi_x = min(s["x1"], e["x1"]) - NODE_W, max(s["x2"], e["x2"]) + NODE_W
+        lo_y, hi_y = min(s["y2"], e["y1"]) - NODE_H, max(s["y2"], e["y1"]) + NODE_H
+        obstacles = [box for other, box in scene["visible"]
+                     if other not in (nid, choice.next_node_id)
+                     and box["x2"] >= lo_x and box["x1"] <= hi_x
+                     and box["y2"] >= lo_y and box["y1"] <= hi_y]
+        points = route_edge(s, e, obstacles, source_port=port)
+        screen = [coord for x, y in points for coord in (_sx(x), _sy(y))]
+        canvas.create_line(*screen, arrow=tk.LAST, fill=col,
+                           width=max(1, int(1.5*sc)), smooth=True, tags=tags)
         if detail == "full":
-            canvas.create_text((sx_m+ex_m)/2, my, text=choice.text,
+            lx, ly = label_point(points)
+            canvas.create_text(_sx(lx), _sy(ly), text=choice.text,
                                 width=_sw(130), fill=C["gold"],
                                 font=("Consolas", max(6, min(9, int(7*sc)))), tags=tags)
 
@@ -1392,11 +1409,19 @@ def main(start_mainloop=True, autosave_dir=None):
 
     def open_json():
         global tree, selected_node_id, selected_node_ids, _highlights_suppressed
-        path = filedialog.askopenfilename(filetypes=[("JSON files","*.json"),("All","*")])
+        path = filedialog.askopenfilename(filetypes=[
+            ("Dialogue files", "*.json *.yarn *.ink"),
+            ("JSON files", "*.json"), ("Yarn", "*.yarn"), ("Ink", "*.ink"),
+            ("All", "*")])
         if not path: return False
+        imported_warnings = []
         try:
-            loaded = load_from_json(path)
-        except (DialogueFormatError, OSError) as exc:
+            if os.path.splitext(path)[1].lower() in (".yarn", ".ink"):
+                result = import_file(path)
+                loaded, imported_warnings = result.tree, result.warnings
+            else:
+                loaded = load_from_json(path)
+        except (DialogueFormatError, ImportFailure, OSError) as exc:
             # Current graph is untouched - never replace it with a partial load,
             # and the user is not asked about discarding work for a broken file.
             panel_status.config(text=f"open failed: {exc}")
@@ -1407,12 +1432,20 @@ def main(start_mainloop=True, autosave_dir=None):
         _undo_stack.clear(); _redo_stack.clear()
         _highlights_suppressed = False
         _clear_panel(); init_positions()
-        doc.mark_saved(_snapshot(), os.path.abspath(path))
+        is_script = os.path.splitext(path)[1].lower() in (".yarn", ".ink")
+        doc.mark_saved(_snapshot(), None if is_script else os.path.abspath(path))
         autosave_now()
         _show_start_if_nothing_visible()
         draw_all(); refresh_highlights()
-        note = " (old format: saving upgrades it to schema v2)" \
-            if loaded.loaded_version < 2 else " ✓"
+        if is_script:
+            note = " (imported; save as JSON to keep it)"
+            if imported_warnings:
+                messagebox.showwarning(
+                    "Import warnings", "\n".join(imported_warnings), parent=window)
+        elif loaded.loaded_version < 2:
+            note = " (old format: saving upgrades it to schema v2)"
+        else:
+            note = " ✓"
         panel_status.config(text=f"opened ← {os.path.basename(path)}{note}")
         return True
 
@@ -1803,6 +1836,54 @@ def main(start_mainloop=True, autosave_dir=None):
         q_entry.bind("<Return>", lambda e: (lb.selection_set(0) if lb.size() > 0 else None, _jump()))
         win.bind("<Escape>", lambda e: win.destroy()); _search()
 
+
+    # ── KEYBOARD SHORTCUTS HELP ───────────────────────────────────────────────
+    SHORTCUTS = [
+        ("Ctrl+O", "open dialogue (JSON, Yarn or Ink)"),
+        ("Ctrl+S", "save"),
+        ("Ctrl+Shift+S", "save as"),
+        ("Ctrl+N", "new dialogue"),
+        ("Ctrl+F", "find node"),
+        ("Ctrl+Z", "undo"),
+        ("Ctrl+Y / Ctrl+Shift+Z", "redo"),
+        ("Ctrl+C / Ctrl+V", "copy / paste selected nodes"),
+        ("Ctrl+L", "auto layout (undoable)"),
+        ("F1", "this shortcuts window"),
+        ("F2", "rename selected node inline"),
+        ("Delete", "delete selected nodes (asks first)"),
+        ("Home", "fit whole graph to view"),
+        ("Arrow keys", "move selection by 10 px"),
+        ("Mouse wheel", "zoom"),
+        ("Middle drag / Ctrl+drag", "pan canvas"),
+        ("Shift+click / drag empty area", "multi-select"),
+        ("Double-click node", "rename inline"),
+        ("Right-click node", "context menu"),
+        ("Esc", "close dialog"),
+    ]
+    _shortcuts_win = None
+
+    def open_shortcuts():
+        global _shortcuts_win
+        if _shortcuts_win and tk.Toplevel.winfo_exists(_shortcuts_win):
+            _shortcuts_win.lift(); _shortcuts_win.focus_force(); return
+        _shortcuts_win = win = tk.Toplevel(window)
+        win.title("Keyboard Shortcuts"); win.geometry("580x640")
+        win.configure(bg=C["panel"])
+        tk.Label(win, text="Keyboard shortcuts", bg=C["panel"], fg=C["text"],
+                 font=("Georgia", 13, "bold")).pack(anchor="w", padx=16, pady=(14, 8))
+        body = tk.Frame(win, bg=C["panel"]); body.pack(fill=tk.BOTH, expand=True, padx=16)
+        for keys, what in SHORTCUTS:
+            row = tk.Frame(body, bg=C["row"]); row.pack(fill=tk.X, pady=1)
+            tk.Label(row, text=keys, bg=C["row"], fg=C["blood_pale"],
+                     font=("Consolas", 9, "bold"), width=30, anchor="w"
+                     ).pack(side=tk.LEFT, padx=8, pady=3)
+            tk.Label(row, text=what, bg=C["row"], fg=C["text"],
+                     font=("Consolas", 9), anchor="w").pack(side=tk.LEFT, pady=3)
+        tk.Button(win, text="Close", bg=C["section"], fg=C["blood"], relief=tk.FLAT,
+                  font=("Consolas", 9), command=win.destroy).pack(
+                      fill=tk.X, padx=16, pady=12)
+        win.bind("<Escape>", lambda e: win.destroy())
+
     window.bind("<Control-f>", lambda e: open_search()); window.bind("<Control-F>", lambda e: open_search())
 
     window.bind("<Control-s>", quick_save)
@@ -1835,6 +1916,7 @@ def main(start_mainloop=True, autosave_dir=None):
     window.bind("<Control-C>", _key(copy_selection))
     window.bind("<Control-v>", _key(paste_selection))
     window.bind("<Control-V>", _key(paste_selection))
+    window.bind("<F1>", lambda e: (open_shortcuts(), "break")[1])
     window.bind("<Control-n>", lambda e: (new_dialogue(), "break")[1])
     window.bind("<Control-N>", lambda e: (new_dialogue(), "break")[1])
     window.protocol("WM_DELETE_WINDOW", request_close)
@@ -1847,7 +1929,8 @@ def main(start_mainloop=True, autosave_dir=None):
                          ("validate", open_validate),
                          ("playtest", open_playtest),
                          ("auto layout", auto_layout),
-                         ("fit view", fit_to_view)]:
+                         ("fit view", fit_to_view),
+                         ("shortcuts", open_shortcuts)]:
         tk.Button(toolbar, text=_label, bg=C["row"], fg=C["text_dim"],
                   relief=tk.FLAT, font=MONO_SM, cursor="hand2", command=_cmd,
                   highlightthickness=1, highlightbackground=C["border_mid"],
@@ -1903,6 +1986,7 @@ def main(start_mainloop=True, autosave_dir=None):
                     "open_variables": open_variables,
                     "apply_variables_text": apply_variables_text,
                     "open_export": open_export,
+                    "open_shortcuts": open_shortcuts,
                     "export_to": export_to,
                     "playtest_choose": playtest_choose,
                     "playtest_back": playtest_back,
